@@ -350,6 +350,7 @@ pub fn legend(width: usize) -> Vec<Line<'static>> {
     for status in [
         Status::Reproduced,
         Status::Differs,
+        Status::OtherProcessor,
         Status::Timing,
         Status::AuthorData,
         Status::Incomplete,

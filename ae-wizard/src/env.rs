@@ -362,7 +362,7 @@ pub fn detect_environment(
     }
 }
 
-fn read_perf_event_paranoid() -> Option<i32> {
+pub fn read_perf_event_paranoid() -> Option<i32> {
     fs::read_to_string("/proc/sys/kernel/perf_event_paranoid")
         .ok()?
         .trim()

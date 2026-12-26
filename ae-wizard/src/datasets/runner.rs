@@ -23,10 +23,10 @@ use crate::datasets::catalog::{
     dinero_sizes, kernel_mlir_path, kernels_for, parallel_kernel_mlir_path, parallel_kernels_for,
     parallel_threads_for, set_counts_for, stage_workers, stages_for,
 };
-use crate::datasets::cpus::{allowed_cpus, place_threads};
+use crate::datasets::cpus::{Placement, allowed_cpus, place_threads};
 use crate::datasets::curve::MrcModel;
 use crate::db::{RunLock, StateDb, sha256_file};
-use crate::env::parse_cpu_list;
+use crate::env::{parse_cpu_list, read_perf_event_paranoid};
 use crate::license;
 use crate::reference::{GB10_COUNTERS_CSV, expected_item_seconds, parse_rows};
 use crate::types::{
@@ -1917,7 +1917,15 @@ fn run_parallel_hw(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String> 
 
             let traces = TraceFiles { dir: &dir, name: &name, keep: ctx.cfg.keep_large_traces };
             traces.delete();
-            let cpus = place_threads(threads)?;
+            let Placement { cpus, equal_speed } = place_threads(threads)?;
+            if !equal_speed {
+                ctx.log(
+                    LogLevel::Warn,
+                    format!(
+                        "This computer has too few cores of the same speed for {item_key}. The prediction assumes that all threads progress at the same speed, so its error can be too large."
+                    ),
+                );
+            }
             let mut capture = Command::new("taskset");
             capture.args(["-c", &list(&cpus)]).arg(&exe).arg(&prefix);
             ctx.run_checked(&mut capture, &format!("capture hardware trace {item_key}"))?;
@@ -2113,9 +2121,14 @@ impl L1dCounters {
             .find(|cpu| allowed.contains(cpu))
             .ok_or_else(|| anyhow!("this process may not use a Cortex-X925 core"))?;
         let counters = Self { perf: ctx.tool(&["perf"], None), pmu, cpu };
-        counters
-            .count(ctx, Path::new("true"), "test of the L1D counters")
-            .context("`perf` cannot read the L1D counters of the Cortex-X925")?;
+        counters.count(ctx, Path::new("true"), "test of the L1D counters").map_err(|err| {
+            match read_perf_event_paranoid() {
+                Some(level @ 3..) => anyhow!(
+                    "Linux does not permit this program to read the hardware counters, because kernel.perf_event_paranoid is {level}. To permit it until the next restart, run `sudo sysctl kernel.perf_event_paranoid=2`"
+                ),
+                _ => err.context("`perf` cannot read the L1D counters of the Cortex-X925"),
+            }
+        })?;
         Ok(counters)
     }
 

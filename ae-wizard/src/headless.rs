@@ -441,6 +441,7 @@ fn summary_text(report: &Report) -> String {
         Status::Differs,
         Status::Incomplete,
         Status::NotRun,
+        Status::OtherProcessor,
         Status::Timing,
         Status::AuthorData,
     ] {

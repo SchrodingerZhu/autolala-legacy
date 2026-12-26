@@ -188,7 +188,7 @@ pub fn status_style(status: Status) -> Style {
         Status::Reproduced => Style::new().fg(Color::Green).bold(),
         Status::Differs => ALERT,
         Status::Incomplete => Style::new().fg(Color::Magenta).bold(),
-        Status::Timing | Status::AuthorData => Style::new().bold(),
+        Status::OtherProcessor | Status::Timing | Status::AuthorData => Style::new().bold(),
         Status::NotRun => Style::new(),
     }
 }

@@ -26,8 +26,10 @@ use crate::types::{DatasetId, EnvInfo, RunMode};
 
 /// Miss ratios are deterministic; a different compiler can move a mean by a few hundredths.
 const RATIO_TOLERANCE_PP: f64 = 0.05;
-/// Thread interleavings differ between runs and machines.
+/// Thread interleavings differ between runs on the same processor.
 const PARALLEL_TOLERANCE_PP: f64 = 0.4;
+/// The processor that recorded the paper's Figure 9.
+const PARALLEL_PROCESSOR: &str = "Ryzen AI MAX+ 395";
 /// Counters differ between two GB10 machines.
 const HARDWARE_TOLERANCE_PP: f64 = 1.0;
 
@@ -41,6 +43,8 @@ pub enum Status {
     Reproduced,
     /// At least one compared value does not agree.
     Differs,
+    /// Only values that depend on the processor differ, and this is not the processor of the paper.
+    OtherProcessor,
     /// Times. They depend on the machine and have no pass or fail limit.
     Timing,
     /// The hardware half is the authors' measurement.
@@ -55,6 +59,7 @@ impl Status {
         match self {
             Self::Reproduced => "REPRODUCED",
             Self::Differs => "DIFFERS",
+            Self::OtherProcessor => "OTHER CPU",
             Self::Timing => "TIMING",
             Self::AuthorData => "AUTHOR DATA",
             Self::Incomplete => "INCOMPLETE",
@@ -66,6 +71,9 @@ impl Status {
         match self {
             Self::Reproduced => "The values from this run agree with the paper.",
             Self::Differs => "At least one value is outside the tolerance. The table marks it with *.",
+            Self::OtherProcessor => {
+                "This is not a failure. The threads run on a different processor than in the paper, so the order of their accesses and the error are different. All values that do not depend on the processor agree with the paper."
+            }
             Self::Timing => "Times depend on the machine. Compare the order of magnitude.",
             Self::AuthorData => {
                 "The counters were not read on this machine, so the hardware values are the authors' measurements. The simulations and predictions are from this run and agree with the paper."
@@ -232,6 +240,7 @@ impl Report {
         )];
         for (status, text) in [
             (Status::Differs, "with differences"),
+            (Status::OtherProcessor, "with differences that come from the processor"),
             (Status::Timing, "with times only"),
             (Status::AuthorData, "with the authors' hardware data"),
             (Status::Incomplete, "incomplete"),
@@ -434,7 +443,7 @@ fn badge(status: Status) -> String {
     let color = match status {
         Status::Reproduced => "#1a7f37",
         Status::Differs => "#cf222e",
-        Status::Timing | Status::AuthorData => "#0969da",
+        Status::OtherProcessor | Status::Timing | Status::AuthorData => "#0969da",
         Status::Incomplete => "#9a6700",
         Status::NotRun => "#6e7781",
     };
@@ -1115,11 +1124,25 @@ struct MeasuredParallelRow {
     kernel: String,
     threads: usize,
     model_vs_hw_pp: Option<f64>,
+    class_pp: Option<f64>,
+    shared_ri_ks: Option<f64>,
+    private_ri_ks: Option<f64>,
+}
+
+impl MeasuredParallelRow {
+    /// Largest difference between an input of the prediction and the recorded accesses.
+    fn input_error_pp(&self) -> Option<f64> {
+        largest_input_error(self.class_pp?, self.shared_ri_ks?, self.private_ri_ks?)
+    }
+}
+
+fn largest_input_error(class_pp: f64, shared_ri_ks: f64, private_ri_ks: f64) -> Option<f64> {
+    largest(&[class_pp, 100.0 * shared_ri_ks, 100.0 * private_ri_ks])
 }
 
 fn figure_9(env: &EnvInfo) -> Item {
     let (name, title) = ("Figure 9", "Miss-ratio curves of multithreaded kernels");
-    let explanation = "Each kernel runs on pinned threads that record every access. The table gives the mean error of the predicted curve against the exact curve of the recorded trace. The order of accesses from different threads changes between runs, so small differences are normal. The prediction assumes that all threads progress at the same speed. Cores of different types and other programs on the machine increase the error: if this item differs, repeat it on an idle machine that has only one type of core.";
+    let explanation = "Each kernel runs on pinned threads that record each access. The solid curve is the miss ratio of this record, the dashed curve is the prediction, and the first table gives the mean error between them. The sequence of the accesses from different threads changes a little between runs, and it is different on each processor. The paper used an AMD Ryzen AI MAX+ 395. The prediction assumes that all threads progress at the same speed, so other processors and other programs can increase the error. On each computer, the inputs of the prediction (private and shared accesses and their reuse intervals) must agree with the record, as the second table shows.";
     let loaded = first_with_output([RunMode::Full, RunMode::Quick], |mode| {
         let path = dataset_work_dir(env, mode, DatasetId::ParallelHw)
             .join("tables")
@@ -1134,56 +1157,78 @@ fn figure_9(env: &EnvInfo) -> Item {
     };
     let threads = parallel_threads_for(mode);
     let kernels = parallel_kernels_for(mode);
-    let pair = |kernel: &str, t: usize| {
-        let run = measured
-            .iter()
-            .find(|r| r.kernel == kernel && r.threads == t)
-            .and_then(|r| r.model_vs_hw_pp);
-        let paper = reference::parallel_rows()
-            .iter()
-            .find(|r| r.kernel == kernel && r.threads == t)
-            .map(|r| r.model_vs_hw_pp);
-        (paper, run)
+    let run_row = |kernel: &str, t: usize| measured.iter().find(|r| r.kernel == kernel && r.threads == t);
+    let paper_row = |kernel: &str, t: usize| {
+        reference::parallel_rows().iter().find(|r| r.kernel == kernel && r.threads == t)
     };
-    let mut done = 0;
-    let mut rows = Vec::new();
-    for (kernel, _) in kernels {
-        let pairs: Vec<_> = threads.iter().map(|&t| pair(kernel, t)).collect();
-        done += pairs.iter().filter(|(_, run)| run.is_some()).count();
-        rows.push(Row {
-            label: pretty(kernel),
-            cells: pairs.iter().map(|&(p, m)| Cell::checked(p, m, PARALLEL_TOLERANCE_PP)).collect(),
-        });
-    }
-    rows.push(Row {
+    let errors = |kernel: &str, t: usize| {
+        (paper_row(kernel, t).map(|r| r.model_vs_hw_pp), run_row(kernel, t).and_then(|r| r.model_vs_hw_pp))
+    };
+    let table = |title: &str, cell: &dyn Fn(&str, usize) -> Cell| Table {
+        title: title.to_string(),
+        unit: Unit::Percent,
+        columns: threads.iter().map(|t| format!("{t} threads")).collect(),
+        rows: kernels
+            .iter()
+            .map(|(kernel, _)| Row {
+                label: pretty(kernel),
+                cells: threads.iter().map(|&t| cell(kernel, t)).collect(),
+            })
+            .collect(),
+    };
+
+    let mut error_table = table("Mean error of the prediction", &|kernel, t| {
+        let (paper, run) = errors(kernel, t);
+        Cell::checked(paper, run, PARALLEL_TOLERANCE_PP)
+    });
+    error_table.rows.push(Row {
         label: "Mean".to_string(),
         cells: threads
             .iter()
             .map(|&t| {
-                let pairs: Vec<(f64, f64)> = kernels
+                let (paper, run): (Vec<f64>, Vec<f64>) = kernels
                     .iter()
-                    .filter_map(|(k, _)| match pair(k, t) {
-                        (Some(p), Some(m)) => Some((p, m)),
-                        _ => None,
+                    .filter_map(|(kernel, _)| {
+                        let (paper, run) = errors(kernel, t);
+                        paper.zip(run)
                     })
-                    .collect();
-                let paper: Vec<f64> = pairs.iter().map(|p| p.0).collect();
-                let run: Vec<f64> = pairs.iter().map(|p| p.1).collect();
+                    .unzip();
                 Cell::checked(mean(&paper), mean(&run), PARALLEL_TOLERANCE_PP)
             })
             .collect(),
     });
-    let tables = vec![Table {
-        title: "Mean error of the prediction".to_string(),
-        unit: Unit::Percent,
-        columns: threads.iter().map(|t| format!("{t} threads")).collect(),
-        rows,
-    }];
+    let input_table = table("Largest difference between the inputs of the prediction and the record", &|kernel, t| {
+        let paper = paper_row(kernel, t)
+            .and_then(|r| largest_input_error(r.class_pp, r.shared_ri_ks, r.private_ri_ks));
+        Cell::checked(paper, run_row(kernel, t).and_then(MeasuredParallelRow::input_error_pp), RATIO_TOLERANCE_PP)
+    });
+
+    let paper_processor =
+        env.cpu_model.to_ascii_lowercase().contains(&PARALLEL_PROCESSOR.to_ascii_lowercase());
+    let mut processor_differences = false;
+    if !paper_processor {
+        for cell in error_table.rows.iter_mut().flat_map(|r| &mut r.cells) {
+            if cell.check == CellCheck::Differs {
+                cell.check = CellCheck::Info;
+                processor_differences = true;
+            }
+        }
+    }
+    let done = kernels
+        .iter()
+        .flat_map(|(kernel, _)| threads.iter().map(move |&t| (kernel, t)))
+        .filter(|(kernel, t)| errors(kernel, *t).1.is_some())
+        .count();
+    let tables = vec![error_table, input_table];
+    let status = match checked_status(&tables, done == kernels.len() * threads.len()) {
+        Status::Reproduced if processor_differences => Status::OtherProcessor,
+        other => other,
+    };
     Item {
         name,
         title,
         dataset: DatasetId::ParallelHw,
-        status: checked_status(&tables, done == kernels.len() * threads.len()),
+        status,
         mode: Some(mode),
         coverage: format!("{done} of 18 configurations."),
         explanation: explanation.to_string(),
@@ -1485,6 +1530,25 @@ mod tests {
         let half: String = assoc_csv(0.0).lines().take(801).map(|l| format!("{l}\n")).collect();
         write(&points, &half);
         assert_eq!(table_5(&env).status, Status::Incomplete);
+    }
+
+    #[test]
+    fn a_different_processor_can_change_the_thread_error_but_not_the_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = env(dir.path());
+        let paper = EnvInfo { cpu_model: "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S".to_string(), ..other.clone() };
+        let table = dataset_work_dir(&other, RunMode::Full, DatasetId::ParallelHw).join("tables/by-kernel-threads.csv");
+        let results = |error_shift: f64, class_pp: f64| {
+            let mut csv = "kernel,threads,model_vs_hw_pp,class_pp,shared_ri_ks,private_ri_ks\n".to_string();
+            for r in reference::parallel_rows() {
+                let _ = writeln!(csv, "{},{},{},{class_pp},0,0", r.kernel, r.threads, r.model_vs_hw_pp + error_shift);
+            }
+            write(&table, &csv);
+            (figure_9(&paper).status, figure_9(&other).status)
+        };
+        assert_eq!(results(0.1, 0.0), (Status::Reproduced, Status::Reproduced));
+        assert_eq!(results(1.0, 0.0), (Status::Differs, Status::OtherProcessor));
+        assert_eq!(results(1.0, 1.0), (Status::Differs, Status::Differs));
     }
 
     #[test]

@@ -119,7 +119,7 @@ impl Row {
             Self::SimJobs => "Number of simulators that run at the same time. Each one needs up to 2 GiB of memory.".to_string(),
             Self::AnalyzerJobs => "Number of derivations that run at the same time. Without a Symbolica license, only one can run.".to_string(),
             Self::Threads => "Thread counts of the multithreaded kernels. The paper uses 2, 4 and 8. Use only counts up to the number of processor cores.".to_string(),
-            Self::KeepTraces => "The full run writes about 24 GB of memory traces for Figure 9. The program deletes them after use, unless you keep them.".to_string(),
+            Self::KeepTraces => "The full run writes about 95 GB of memory traces for Figure 9, and at most 17 GB at the same time. The program deletes them after use, unless you keep them.".to_string(),
             Self::Pictures => "How the terminal shows the figures. If a figure is not visible or not readable, select \"halfblocks\", \"braille\" or \"ascii\". \"ascii\" also limits all screens to 7-bit characters.".to_string(),
             Self::License => "You do not need a license. A license only allows several derivations at the same time. Press Enter to enter a key, to request one, or to remove it.".to_string(),
             Self::Machine => format_env_report(&app.env, &app.cfg),

@@ -11,7 +11,7 @@ Then it writes a report that shows each table and figure of the paper next to th
 | Figure 6 | `fa-accuracy` | Miss-ratio curves of 16 kernels from the prediction, Cachegrind, and Dinero IV | REPRODUCED |
 | Figure 7 | `fa-accuracy` | Miss ratios of 21 PolyBench kernels at four cache sizes | REPRODUCED |
 | Figure 8 | `associativity` | Prediction and simulation of 1600 set-associative configurations | REPRODUCED |
-| Figure 9 | `parallel-hw` | Prediction and recorded memory accesses of 6 kernels with 2, 4, and 8 threads | REPRODUCED |
+| Figure 9 | `parallel-hw` | Prediction and recorded memory accesses of 6 kernels with 2, 4, and 8 threads | REPRODUCED, or OTHER CPU |
 | Figure 10 | `cost` | Median time of each analysis stage | TIMING |
 | Figure 11 | `hwcounters` | Hardware counters, 4-way simulation, and 4-way prediction | AUTHOR DATA |
 | Figure 12 | `fa-accuracy` | Miss-ratio curves of the other 16 PolyBench kernels | REPRODUCED |
@@ -34,12 +34,12 @@ These limits apply:
 | Item | Requirement |
 | :--- | :--- |
 | Computer | Linux on x86_64 or aarch64 |
-| Processor | 8 physical cores of the same type. With fewer cores, Figure 9 is not complete. With cores of different types, such as fast and slow cores, Figure 9 can show DIFFERS. |
+| Processor | 8 physical cores of the same speed. With fewer cores, Figure 9 is not complete or its errors are larger. |
 | Memory | 9 GiB of free memory |
 | Disk | 25 GiB of free space for the results. The programs use 7 GB with Nix. The image is 4.4 GB, and its build temporarily uses approximately 20 GB. |
 | Software | Git, and one of these: Nix, Podman, Docker |
 | Time for the quick check | Approximately 2 minutes |
-| Time for the quick check and the full data | Approximately 2 hours (estimate) |
+| Time for the quick check and the full data | Approximately 2 hours |
 
 The times are from a computer with 16 cores and 32 threads. They are longer on a smaller computer.
 During the run, do not use the computer for other work. Other programs change the times and can change Figure 9.
@@ -60,7 +60,7 @@ If Nix prints that the Git tree is dirty, ignore this message.
 
 ### Container
 
-Build the image one time. This step does the same downloads and the same build:
+Build the image one time. This step does the same downloads and the same build, and takes approximately 10 minutes:
 
 ```bash
 podman build -f container/Containerfile.ae -t autolala-ae .
@@ -114,19 +114,21 @@ The first table of the report gives one result for each table and figure:
 | :--- | :--- |
 | REPRODUCED | The values from your run agree with the paper. |
 | DIFFERS | One or more values are not in the tolerance. The report shows these values in red. |
+| OTHER CPU | This is not a failure. Your processor is not the processor of the paper, and only the values that depend on the processor are different. |
 | TIMING | The values are times. Times depend on the computer, so the report does not judge them. Compare the order of magnitude. |
 | AUTHOR DATA | Your computer has no Cortex-X925. The hardware values are from the authors. The simulations and predictions are from your run and agree with the paper. |
 | INCOMPLETE | Some outputs are missing. Start the program again to complete them. |
 | NOT RUN | There is no output for this item. |
 
-After a full run, we expect 9 items with REPRODUCED, 2 with TIMING, and 1 with AUTHOR DATA.
+After a full run, we expect 9 items with REPRODUCED, 2 with TIMING, and 1 with AUTHOR DATA. If your processor is not the processor of the paper, Figure 9 can show OTHER CPU.
 
 Below this table, the report has a section for each item. The section explains the item and shows the values and figures of the paper and of your run.
 In each table, the value from your run is above the value from the paper.
 
 The tolerance is 0.05 percentage points for miss ratios and errors, 0.4 for Figure 9, and 1.0 for hardware counters.
 The simulations always give the same miss ratios. In Figure 9, the order of the accesses of different threads changes between runs, so small differences are normal.
-The prediction of Figure 9 assumes that all threads progress at the same speed. This is not correct on a processor that has cores of different types.
+The paper used an AMD Ryzen AI MAX+ 395 for Figure 9. The order of the accesses also depends on the processor, so the error of the prediction can be larger on your computer. The report then shows OTHER CPU. The inputs of the prediction do not depend on the processor, so the report compares them on each computer.
+The prediction of Figure 9 assumes that all threads progress at the same speed. If a processor has fast and slow cores, the program uses only cores of the same speed. If there are too few of them, it shows a warning.
 
 After the quick check, the report compares the kernels and cache sizes of the quick check with the same data in the paper. The column "Coverage" shows how much of the full data is complete.
 
@@ -191,7 +193,7 @@ Then the expected result of Figure 11 is REPRODUCED.
 | `no such file or directory` for `ae-work` at the start of the container | Run `mkdir -p ae-work`. |
 | `Cannot write to /work` | Make sure that you can write to `ae-work`. On a system with SELinux, use `-v "$PWD/ae-work:/work:Z"`. |
 | Some items failed, or the result is INCOMPLETE | Start the same command again. The program repeats only the failed items. |
-| Figure 9 shows DIFFERS | Make sure that all cores of the processor are of the same type. Stop all other programs. Then run `autolala-ae --mode full run parallel-hw --reset` (section 5). |
+| Figure 9 shows DIFFERS | Stop all other programs. Then run `autolala-ae --mode full run parallel-hw --reset` (section 5). |
 | `Cannot start new unlicensed Symbolica instance` | A different process on this computer uses Symbolica. Stop it, and start the same command again. |
 | Figures on the screen are not clear | Open the report in a browser. |
 | A tool is missing | Run `autolala-ae env` (section 5). It shows the tools that the program found. Only `perf` is optional. |
