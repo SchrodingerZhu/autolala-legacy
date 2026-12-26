@@ -37,6 +37,9 @@ pub enum Scheduler {
     /// A thread runs a geometric number of accesses before yielding. Probes the
     /// assumption that interleaving happens per access, which no real core does.
     Burst { mean_run: f64 },
+    /// Not a simulated interleaving: the order was recorded from real threads
+    /// by `psample-replay`. The interleaver refuses it.
+    Hardware,
 }
 
 impl Scheduler {
@@ -46,6 +49,7 @@ impl Scheduler {
             Self::RoundRobin => "round_robin",
             Self::SkewedSpeed { .. } => "skewed_speed",
             Self::Burst { .. } => "burst",
+            Self::Hardware => "hardware",
         }
     }
 }
@@ -145,6 +149,9 @@ impl<'a, 'r> Interleaver<'a, 'r> {
                     }
                 }
                 self.live.len() - 1
+            }
+            Scheduler::Hardware => {
+                unreachable!("Scheduler::Hardware is only valid for recorded traces")
             }
             Scheduler::Burst { mean_run } => {
                 if let Some((tid, remaining)) = self.burst

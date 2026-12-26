@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Hardware-counter figure: per kernel, the GB10 refill ratio against the
+simulations/predictions at the same 64 KiB 4-way geometry (dot plot on one
+axis; replaces the grouped bar chart)."""
+import csv, os
+from pathlib import Path
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.ticker
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+OUT = Path(os.environ.get("HW_OUT", HERE.parent))
+FIG = OUT / "figures"
+plt.rcParams.update({"font.size": 7, "legend.fontsize": 6.3, "xtick.labelsize": 6.3, "ytick.labelsize": 6,
+                     "axes.linewidth": 0.5, "grid.color": "#e6e6e2", "grid.linewidth": 0.45, "pdf.fonttype": 42,
+                     "savefig.dpi": 220})
+
+
+def main():
+    FIG.mkdir(exist_ok=True, parents=True)
+    rows = list(csv.DictReader(open(OUT / "results" / "comparison.csv")))
+    has_hw = any(r.get("hw_refill_ratio") for r in rows)
+    if has_hw:
+        big = [r for r in rows if float(r.get("hw_refills") or 0) >= 600_000]
+        if not big:
+            big = rows
+        big.sort(key=lambda r: float(r.get("hw_refill_ratio") or 0))
+    else:
+        big = list(rows)
+        big.sort(key=lambda r: float(r.get("modulo4_sim") or r.get("hashed4_sim") or 0))
+    if not big:
+        print("[hw] no rows in comparison.csv; skipping figure")
+        return
+    names = [r["kernel"].replace("_pattern", "").replace("_", " ") for r in big]
+    y = np.arange(len(big))
+    fig, ax = plt.subplots(figsize=(3.4, 0.16 * len(big) + 0.8))
+    series = [("modulo4_sim", "Cachegrind, 4-way, modulo mapping", "#eb6834", "s", 4.2, True, 3),
+              ("hashed4_sim", "Cachegrind, 4-way, uniform mapping", "#1baf7a", "D", 3.0, False, 4),
+              ("pred_4way", "prediction, 4-way transformed", "#2a78d6", "^", 3.4, False, 4)]
+    if has_hw:
+        series.append(("hw_refill_ratio", "hardware (l1d_cache_refill)", "#1a1a19", "o", 2.6, True, 5))
+    for key, label, color, marker, ms, filled, z in series:
+        xs = [100 * float(r[key]) if r.get(key) else np.nan for r in big]
+        ax.plot(xs, y, ls="none", marker=marker, ms=ms, mfc=color if filled else "none", mec=color, mew=0.9, label=label, zorder=z)
+    ax.set_yticks(y); ax.set_yticklabels(names)
+    ax.set_xlabel("L1D miss / refill ratio (%), 64 KiB 4-way, 64-byte lines")
+    ax.set_xscale("log")
+    ax.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g}"))
+    for s in ("top", "right"):
+        ax.spines[s].set_visible(False)
+    for s in ("left", "bottom"):
+        ax.spines[s].set_color("#c8c8c3")
+    ax.tick_params(length=2, color="#c8c8c3")
+    ax.grid(True, axis="x")
+    handles, labels = ax.get_legend_handles_labels()
+    order = [3, 0, 1, 2] if has_hw else [0, 1, 2]
+    ax.legend([handles[i] for i in order], [labels[i] for i in order], frameon=False, loc="upper center",
+              bbox_to_anchor=(0.42, -0.14), ncol=2, handlelength=1.4, columnspacing=1.2)
+    fig.tight_layout(pad=0.3)
+    for ext in ("pdf", "png"):
+        fig.savefig(FIG / f"hw-vs-sim.{ext}", bbox_inches="tight")
+    print(f"[hw] wrote {FIG}/hw-vs-sim.pdf ({len(big)} kernels)")
+
+
+if __name__ == "__main__":
+    main()

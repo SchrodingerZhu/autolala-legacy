@@ -47,6 +47,9 @@ pub struct RunConfig {
     /// Track exact reuse distance as well as reuse interval. Costs memory
     /// proportional to the working set.
     pub track_distance: bool,
+    /// Histogram only reuses of these data (second-pass measurement of the
+    /// sequential reuse interval of shared data).
+    pub data_filter: Option<rustc_hash::FxHashSet<address::DataId>>,
 }
 
 /// Runs one sample to completion.
@@ -92,6 +95,9 @@ pub fn run<'a>(tree: &'a Tree<'a>, config: &RunConfig) -> Result<Sampler> {
         config.binner,
         config.track_distance,
     );
+    if let Some(filter) = &config.data_filter {
+        sampler = sampler.with_data_filter(filter.clone());
+    }
     let mut interleaver = Interleaver::new(cursors, config.scheduler.clone(), config.seed)?;
     while let Some((tid, access)) = interleaver.next_access()? {
         sampler.observe(tid, access);

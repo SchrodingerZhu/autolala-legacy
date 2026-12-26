@@ -65,18 +65,52 @@ impl CoolDown {
     }
 }
 
+/// How each access of the loop tree is materialized in the emitted program.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AccessMode {
+    /// A volatile store to the real global array; cachegrind observes the
+    /// linker's addresses (modulo set mapping).
+    Store,
+    /// `--hash`: the store is routed through a bijective block permutation
+    /// into one arena so the set mapping is uniform.
+    Hashed,
+    /// `--emit-trace-program`: no memory is touched; the logical byte offset
+    /// of the element (block-aligned concatenation of all arrays) is appended
+    /// to a Dinero IV binary trace on stdout.
+    Trace,
+    /// `--emit-parallel-trace-program`: the nest runs on real threads with a
+    /// static chunked schedule; every access is performed (volatile store)
+    /// and recorded as `(cycle counter, reference, block)` in a per-thread
+    /// preallocated buffer, written to one file per thread at the end.
+    Threaded,
+}
+
 struct CProgramEmitter<W: Write> {
     writer: BufWriter<W>,
     indent: usize,
-    hashed: bool,
+    mode: AccessMode,
+    /// Trace mode with `--hash`: record the permuted block address, so
+    /// Dinero IV sees the same uniform set mapping as cachegrind does.
+    hashed_trace: bool,
+    /// Threaded mode: access sites numbered in tree order (the sampler's
+    /// reference numbering), and the loop depth being emitted.
+    reference: u32,
+    depth: usize,
+    /// Threaded mode: the array each reference touches, written to the
+    /// program as a table so the post-processor can check its numbering.
+    ref_arrays: Vec<String>,
 }
 
 impl<W: Write> CProgramEmitter<W> {
-    fn new(writer: W, hashed: bool) -> Self {
+    fn new(writer: W, mode: AccessMode, hashed_trace: bool) -> Self {
         CProgramEmitter {
             writer: BufWriter::new(writer),
             indent: 1,
-            hashed,
+            mode,
+            hashed_trace,
+            reference: 0,
+            ref_arrays: Vec::new(),
+            depth: 0,
         }
     }
 
@@ -88,6 +122,31 @@ impl<W: Write> CProgramEmitter<W> {
     }
 
     fn emit(mut self, tree: &Tree) -> Result<()> {
+        if self.mode == AccessMode::Threaded {
+            // One function runs the whole nest; the outermost loop skips the
+            // iterations another thread owns. `__count` selects the sizing
+            // pass (count accesses per thread) or the recording pass.
+            writeln!(self.writer, "static void __kernel(unsigned __tid, int __count) {{")?;
+            self.emit_tree(tree)?;
+            writeln!(self.writer, "}}")?;
+            writeln!(self.writer, "static const unsigned __NREF = {}u;", self.ref_arrays.len())?;
+            write!(self.writer, "static const char *const __REF_ARRAY[] = {{")?;
+            for name in &self.ref_arrays {
+                write!(self.writer, "\"{name}\", ")?;
+            }
+            return Ok(writeln!(self.writer, "0}};")?);
+        }
+        if self.mode == AccessMode::Trace {
+            // Hosted program: the trace is streamed to stdout through a
+            // buffer, so the generator can be piped straight into dineroIV.
+            writeln!(self.writer, "int main() {{")?;
+            self.emit_tree(tree)?;
+            self.emit_indent()?;
+            writeln!(self.writer, "__trace_flush();")?;
+            self.emit_indent()?;
+            writeln!(self.writer, "return 0;")?;
+            return Ok(writeln!(self.writer, "}}")?);
+        }
         writeln!(self.writer, "extern \"C\" void _start() {{")?;
         self.emit_tree(tree)?;
         self.emit_indent()?;
@@ -135,7 +194,34 @@ impl<W: Write> CProgramEmitter<W> {
                 write!(self.writer, "; ivar_{ivar} += {step}",)?;
                 writeln!(self.writer, ") {{")?;
                 self.indent += 1;
+                if self.mode == AccessMode::Threaded && self.depth == 0 {
+                    // schedule(static, chunk): iteration k belongs to thread
+                    // (k / chunk) mod T, k counted from the lower bound;
+                    // chunk 0 means OpenMP's default ceil(trip / T).
+                    self.emit_indent()?;
+                    write!(self.writer, "long __k = (ivar_{ivar} - (")?;
+                    self.emit_affine_map(lower_bound, lower_bound_operands)?;
+                    writeln!(self.writer, ")) / {step};")?;
+                    self.emit_indent()?;
+                    write!(self.writer, "long __trip = ((")?;
+                    self.emit_affine_map(upper_bound, upper_bound_operands)?;
+                    write!(self.writer, ") - (")?;
+                    self.emit_affine_map(lower_bound, lower_bound_operands)?;
+                    writeln!(self.writer, ") + {step} - 1) / {step};")?;
+                    self.emit_indent()?;
+                    writeln!(
+                        self.writer,
+                        "long __chunk_l = __chunk ? __chunk : (__trip + __T - 1) / __T;"
+                    )?;
+                    self.emit_indent()?;
+                    writeln!(
+                        self.writer,
+                        "if (!__seq && (unsigned)((__k / __chunk_l) % __T) != __tid) continue;"
+                    )?;
+                }
+                self.depth += 1;
                 self.emit_tree(body)?;
+                self.depth -= 1;
                 self.indent -= 1;
                 self.emit_indent()?;
                 writeln!(self.writer, "}}")?;
@@ -251,17 +337,54 @@ impl<W: Write> CProgramEmitter<W> {
     fn emit_access(&mut self, array: ValID, operands: &[ValID], map: AffineMap) -> Result<()> {
         let name = array_c_name(array)
             .ok_or_else(|| anyhow!("expected memref/global in access, found: {array}"))?;
-        if self.hashed {
-            // Route the store through the block permutation: the array itself
-            // is only used as a constant-folded address calculator.
+        if self.mode == AccessMode::Threaded {
+            // Perform the access and record (cycle counter, reference, block);
+            // in the sizing pass only count it.
+            let reference = self.reference;
+            self.reference += 1;
+            self.ref_arrays.push(name.clone());
+            write!(self.writer, "{{ if (__count) {{ __n++; }} else {{ ")?;
+            write!(self.writer, "{name}[")?;
+            self.emit_affine_map(&map, operands)?;
+            write!(self.writer, "] = 0; ")?;
             write!(
                 self.writer,
-                "{{ __access(__OFF_{name} + (unsigned long)((const volatile char *)&{name}["
+                "__rec({reference}u, __OFF_{name} + (unsigned long)((const volatile char *)&{name}["
             )?;
             self.emit_affine_map(&map, operands)?;
+            writeln!(self.writer, "] - (const volatile char *)&{name})); }} }}")?;
+            return Ok(());
+        }
+        if self.mode != AccessMode::Store {
+            // Route the access through the logical (block-aligned) offset of
+            // the element: `__OFF_name + byte offset within the array`. The
+            // array itself is only used as a constant-folded address
+            // calculator. `--hash` then permutes and stores; the trace mode
+            // records the offset instead of touching memory.
+            let sink = match self.mode {
+                AccessMode::Hashed => "__access",
+                AccessMode::Trace if self.hashed_trace => "__trace_hashed",
+                AccessMode::Trace => "__trace",
+                AccessMode::Store | AccessMode::Threaded => unreachable!(),
+            };
             write!(
                 self.writer,
-                r#"] - (const volatile char *)&{name})); __asm__ __volatile__ ("" ::: "memory"); }}"#
+                "{{ unsigned long __o = (unsigned long)((const volatile char *)&{name}["
+            )?;
+            self.emit_affine_map(&map, operands)?;
+            write!(self.writer, "] - (const volatile char *)&{name});")?;
+            if self.mode == AccessMode::Trace {
+                // An access past the array would silently land in the next
+                // array's logical range; abort instead (the cachegrind build
+                // faults on the same access).
+                write!(
+                    self.writer,
+                    " if (__builtin_expect(__o >= __SIZE_{name}, 0)) __trace_oob(\"{name}\", __o, __SIZE_{name});"
+                )?;
+            }
+            write!(
+                self.writer,
+                r#" {sink}(__OFF_{name} + __o); __asm__ __volatile__ ("" ::: "memory"); }}"#
             )?;
             return Ok(());
         }
@@ -393,6 +516,52 @@ struct Cli {
     /// a uniform (hashed) set mapping instead of the biased modulo mapping
     #[arg(long)]
     hash: bool,
+
+    /// Explicit comma-separated list of D1 cache sizes (bytes) to simulate.
+    /// Overrides the `--batched` range.
+    #[arg(long, value_delimiter = ',')]
+    cache_sizes: Option<Vec<usize>>,
+
+    /// Write a copy of the emitted C++ program to this path (for inspection).
+    #[arg(long)]
+    dump_program: Option<PathBuf>,
+
+    /// Instead of running cachegrind, compile a native trace generator to this
+    /// path and exit. The generator writes the kernel's access sequence to
+    /// stdout as Dinero IV binary records (`-informat b`): 32-bit little-endian
+    /// logical byte offset, 16-bit size 8, one write-type byte, one pad byte.
+    /// Arrays are laid out back-to-back, each padded to the D1 block size, so
+    /// the trace is a pure function of the loop nest and the array shapes.
+    #[arg(long)]
+    emit_trace_program: Option<PathBuf>,
+
+    /// Round the trailing dimension of every declared array up to a multiple
+    /// of this many elements, so each row starts on a cache line (with 8
+    /// doubles per 64-byte line). The analytical model treats rows that way
+    /// implicitly; 1 keeps the declared (packed) layout.
+    #[arg(long, default_value = "1")]
+    row_align: usize,
+
+    /// Disable the thermal cool-down monitor (which pauses simulation while
+    /// the CPU's Tctl/Tccd sensors read >= 70 C). Use on batch machines.
+    #[arg(long)]
+    no_cooldown: bool,
+
+    /// Instead of running cachegrind, compile a program that runs the loop
+    /// nest on `--threads` real threads (outermost loop, static chunks of
+    /// `--chunk` iterations, 0 = OpenMP's default) and records every access
+    /// as (cycle counter, reference, block) per thread; the program takes an
+    /// output prefix and writes `<prefix>.<tid>` and `<prefix>.meta`.
+    #[arg(long)]
+    emit_parallel_trace_program: Option<PathBuf>,
+
+    /// Thread count for --emit-parallel-trace-program.
+    #[arg(long, default_value = "1")]
+    threads: usize,
+
+    /// Static chunk size for --emit-parallel-trace-program (0 = ceil(trip / threads)).
+    #[arg(long, default_value = "0")]
+    chunk: usize,
 
     /// Database file to store the results
     #[arg(long, short = 'd', default_value = "/tmp/cachegrind.db")]
@@ -571,6 +740,43 @@ fn collect_accessed_arrays(tree: &Tree, out: &mut Vec<String>) {
     }
 }
 
+/// `simulation.dims` names arrays by their `ARRAY_<k>` id, which raffine
+/// assigns in order of first access. A mis-ordered attribute would silently
+/// simulate the wrong footprint, so refuse any access whose rank differs
+/// from the declared shape.
+fn check_access_ranks(tree: &Tree, declared: &[GlobalArrayDeclaration]) -> Result<()> {
+    match tree {
+        Tree::For { body, .. } => check_access_ranks(body, declared),
+        Tree::Block(children) => children
+            .iter()
+            .try_for_each(|c| check_access_ranks(c, declared)),
+        Tree::If { then, r#else, .. } => {
+            check_access_ranks(then, declared)?;
+            r#else
+                .as_ref()
+                .map_or(Ok(()), |e| check_access_ranks(e, declared))
+        }
+        Tree::Access { memref, map, .. } => {
+            let Some(name) = array_c_name(*memref) else {
+                return Ok(());
+            };
+            let Some(decl) = declared.iter().find(|d| d.name == name) else {
+                return Ok(());
+            };
+            let rank = map.num_results();
+            if rank != decl.size.len() {
+                return Err(anyhow!(
+                    "{name} is accessed with {rank} subscripts but declared with {} dimensions; \
+                     `simulation.dims` entries must follow the order in which arrays are first \
+                     accessed (that is how ARRAY_<k> ids are assigned)",
+                    decl.size.len()
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Parse the module's `simulation.dims` attribute:
 /// `"ARRAY_0:200x220;ARRAY_1:200x240"` — a `;`-separated list of
 /// `NAME:D0xD1x...` entries describing arrays of `double`.
@@ -586,7 +792,9 @@ fn parse_simulation_dims(raw: &str) -> Result<Vec<GlobalArrayDeclaration>> {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| anyhow!("simulation.dims entry `{entry}` has a non-numeric dimension"))?;
         if size.is_empty() || size.iter().any(|&d| d == 0) {
-            return Err(anyhow!("simulation.dims entry `{entry}` has an empty dimension"));
+            return Err(anyhow!(
+                "simulation.dims entry `{entry}` has an empty dimension"
+            ));
         }
         out.push(GlobalArrayDeclaration {
             name: name.trim().to_string(),
@@ -601,22 +809,24 @@ fn parse_simulation_dims(raw: &str) -> Result<Vec<GlobalArrayDeclaration>> {
 /// every power-of-two set count sees a uniform set mapping. Block identity
 /// is preserved exactly (distinct logical blocks map to distinct arena
 /// blocks), so fully-associative behavior is unchanged.
-fn emit_hash_preamble<W: Write>(
-    w: &mut W,
-    declared: &[GlobalArrayDeclaration],
+/// Logical layout shared by `--hash` and the trace generator: arrays of
+/// `double` laid out back-to-back in declaration order, each padded to a
+/// block boundary. Returns `(name, byte offset)` per array and the total size.
+fn logical_layout<'a>(
+    flag: &str,
+    declared: &'a [GlobalArrayDeclaration],
     accessed: &[String],
     block_size: usize,
-) -> Result<()> {
+) -> Result<(Vec<(&'a str, u64)>, u64)> {
     for name in accessed {
         if !declared.iter().any(|a| a.name == *name) {
             return Err(anyhow!(
-                "--hash needs the size of every accessed array, but `{name}` is not declared \
+                "{flag} needs the size of every accessed array, but `{name}` is not declared \
                  via memref.global, memref.alloc, or the module's `simulation.dims` attribute"
             ));
         }
     }
     let block = block_size as u64;
-    let log2b = block.trailing_zeros();
     let mut offsets = Vec::new();
     let mut next = 0u64;
     for array in declared {
@@ -624,22 +834,91 @@ fn emit_hash_preamble<W: Write>(
         offsets.push((array.name.as_str(), next));
         next += bytes.div_ceil(block) * block;
     }
-    let total_blocks = (next >> log2b).max(1);
-    // k-bit domain of the permutation; low bits are the (hashed) set index.
+    Ok((offsets, next))
+}
+
+/// Emit the `--emit-trace-program` support code: per-array logical byte
+/// offsets and a buffered writer of Dinero IV binary records to stdout.
+fn emit_trace_preamble<W: Write>(
+    w: &mut W,
+    declared: &[GlobalArrayDeclaration],
+    accessed: &[String],
+    block_size: usize,
+    hashed: bool,
+) -> Result<()> {
+    let (offsets, total) = logical_layout("--emit-trace-program", declared, accessed, block_size)?;
+    if total > u64::from(u32::MAX) {
+        return Err(anyhow!(
+            "--emit-trace-program: logical footprint {total} bytes exceeds Dinero IV's 32-bit addresses"
+        ));
+    }
+    writeln!(
+        w,
+        "\n// --emit-trace-program: Dinero IV binary trace of logical offsets"
+    )?;
+    writeln!(w, "#include <stdio.h>")?;
+    for (name, off) in &offsets {
+        writeln!(w, "static const unsigned long __OFF_{name} = {off}UL;")?;
+    }
+    for array in declared {
+        let bytes = array.size.iter().product::<usize>() as u64 * 8;
+        writeln!(w, "static const unsigned long __SIZE_{} = {bytes}UL;", array.name)?;
+    }
+    writeln!(w, "static void __trace_oob(const char *name, unsigned long off, unsigned long size) {{")?;
+    writeln!(w, "\tfprintf(stderr, \"trace: %s accessed at byte %lu beyond its %lu bytes\\n\", name, off, size); __builtin_trap();")?;
+    writeln!(w, "}}")?;
+    writeln!(w, "static unsigned char __TRACE_BUF[1UL << 20];")?;
+    writeln!(w, "static unsigned long __TRACE_N = 0;")?;
+    writeln!(
+        w,
+        "static void __trace_flush(void) {{ if (__TRACE_N) fwrite(__TRACE_BUF, 1, __TRACE_N, stdout); __TRACE_N = 0; }}"
+    )?;
+    // Record layout is what binaryfmt.c in d4-7 reads: little-endian 4-byte
+    // address, little-endian 2-byte size, 1-byte access type (D4XWRITE = 1,
+    // matching the volatile stores cachegrind sees), 1 pad byte.
+    writeln!(
+        w,
+        "static inline __attribute__((always_inline)) void __trace(unsigned long a) {{"
+    )?;
+    writeln!(w, "\tunsigned char *r = __TRACE_BUF + __TRACE_N;")?;
+    writeln!(
+        w,
+        "\tr[0] = (unsigned char)a; r[1] = (unsigned char)(a >> 8); r[2] = (unsigned char)(a >> 16); r[3] = (unsigned char)(a >> 24);"
+    )?;
+    writeln!(w, "\tr[4] = 8; r[5] = 0; r[6] = 1; r[7] = 0;")?;
+    writeln!(
+        w,
+        "\t__TRACE_N += 8; if (__TRACE_N == sizeof __TRACE_BUF) __trace_flush();"
+    )?;
+    writeln!(w, "}}")?;
+    if hashed {
+        let block = block_size as u64;
+        let log2b = block.trailing_zeros();
+        let total_blocks = (total >> log2b).max(1);
+        emit_perm(w, total_blocks)?;
+        writeln!(
+            w,
+            "static inline __attribute__((always_inline)) void __trace_hashed(unsigned long a) {{"
+        )?;
+        writeln!(
+            w,
+            "\t__trace((__perm(a >> {log2b}) << {log2b}) | (a & {offmask}UL));",
+            offmask = block - 1
+        )?;
+        writeln!(w, "}}")?;
+    }
+    Ok(())
+}
+
+/// Emit `__perm`, the bijective xorshift-multiply permutation of block numbers
+/// over the `k`-bit domain covering `total_blocks` (see `--hash`). Returns
+/// `(k, mask)`.
+fn emit_perm<W: Write>(w: &mut W, total_blocks: u64) -> Result<(u32, u64)> {
     let k = total_blocks.next_power_of_two().trailing_zeros();
     let mask = (1u64 << k) - 1;
     // `x ^= x >> 0` is the zero map, not a bijection — clamp shifts to >= 1.
     let s1 = (k / 2).max(1);
     let s2 = (k / 3).max(1);
-    let arena = (mask + 1) << log2b;
-    writeln!(w, "\n// --hash: uniform set-index permutation over {total_blocks} logical blocks")?;
-    for (name, off) in &offsets {
-        writeln!(w, "static const unsigned long __OFF_{name} = {off}UL;")?;
-    }
-    writeln!(w, "alignas(4096) static volatile unsigned char __ARENA[{arena}UL];")?;
-    // Force-inlined pure register arithmetic: a call would push a return
-    // address and any spill would touch the stack, and cachegrind counts
-    // both as data references. The chain below keeps <= 3 values live.
     writeln!(
         w,
         "static inline __attribute__((always_inline)) unsigned long __perm(unsigned long x) {{"
@@ -648,6 +927,164 @@ fn emit_hash_preamble<W: Write>(
     writeln!(w, "\tx ^= x >> {s2}; x = (x * 0xBF58476D1CE4E5B9UL) & {mask}UL;")?;
     writeln!(w, "\tx ^= x >> {s1}; return x;")?;
     writeln!(w, "}}")?;
+    Ok((k, mask))
+}
+
+/// Emit the `--emit-parallel-trace-program` support code: logical offsets,
+/// a per-thread preallocated record buffer, the cycle-counter read, and a
+/// `main` that sizes the buffers in a counting pass, runs the recording pass
+/// on `threads` pinned threads, and writes `<prefix>.<tid>` plus
+/// `<prefix>.meta`.
+fn emit_threaded_preamble<W: Write>(
+    w: &mut W,
+    declared: &[GlobalArrayDeclaration],
+    accessed: &[String],
+    block_size: usize,
+    threads: usize,
+    chunk: usize,
+) -> Result<()> {
+    let (offsets, total) =
+        logical_layout("--emit-parallel-trace-program", declared, accessed, block_size)?;
+    if total > u64::from(u32::MAX) * block_size as u64 {
+        return Err(anyhow!("logical footprint too large for 32-bit block ids"));
+    }
+    let log2b = (block_size as u64).trailing_zeros();
+    writeln!(w, "\n// --emit-parallel-trace-program: {threads} threads, static chunk {chunk} (0 = ceil(trip/T))")?;
+    writeln!(w, "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <pthread.h>\n#include <sched.h>")?;
+    for (name, off) in &offsets {
+        writeln!(w, "static const unsigned long __OFF_{name} = {off}UL;")?;
+    }
+    // Array table for the .meta file: name, logical byte offset, byte size.
+    writeln!(w, "static const unsigned __NARR = {}u;", offsets.len())?;
+    write!(w, "static const char *const __ARR_NAME[] = {{")?;
+    for (name, _) in &offsets {
+        write!(w, "\"{name}\", ")?;
+    }
+    writeln!(w, "0}};")?;
+    write!(w, "static const unsigned long __ARR_OFF[] = {{")?;
+    for (_, off) in &offsets {
+        write!(w, "{off}UL, ")?;
+    }
+    writeln!(w, "0}};")?;
+    write!(w, "static const unsigned long __ARR_BYTES[] = {{")?;
+    for array in declared {
+        let bytes = array.size.iter().product::<usize>() as u64 * 8;
+        write!(w, "{bytes}UL, ")?;
+    }
+    writeln!(w, "0}};")?;
+    writeln!(w, "static const unsigned __T = {threads}u;")?;
+    writeln!(w, "static const long __chunk = {chunk}L;")?;
+    writeln!(w, "static const unsigned long __BLOCK = {block_size}UL;")?;
+    writeln!(w, "struct __Rec {{ unsigned long long tsc; unsigned int ref; unsigned int block; }};")?;
+    // Per-thread record buffer. The parallel pass preallocates exactly
+    // (count + 1) records so the flush branch never fires there; the
+    // sequential pass streams a bounded buffer to a file instead.
+    writeln!(w, "static __thread struct __Rec *__buf; static __thread unsigned long __n, __cap; static __thread FILE *__seqf;")?;
+    writeln!(w, "static int __seq = 0;")?;
+    writeln!(w, "#if defined(__x86_64__)")?;
+    writeln!(w, "static inline unsigned long long __now(void) {{ return __builtin_ia32_rdtsc(); }}")?;
+    writeln!(w, "#elif defined(__aarch64__)")?;
+    writeln!(w, "static inline unsigned long long __now(void) {{ unsigned long long v; __asm__ volatile(\"mrs %0, cntvct_el0\" : \"=r\"(v)); return v; }}")?;
+    writeln!(w, "#else\n#error \"no cycle counter for this architecture\"\n#endif")?;
+    writeln!(w, "static void __flush(void) {{")?;
+    writeln!(w, "\tif (!__seqf) {{ fprintf(stderr, \"record buffer overflow\\n\"); abort(); }}")?;
+    writeln!(w, "\tfwrite(__buf, sizeof(struct __Rec), __n, __seqf); __n = 0;")?;
+    writeln!(w, "}}")?;
+    writeln!(w, "static inline __attribute__((always_inline)) void __rec(unsigned ref, unsigned long a) {{")?;
+    writeln!(w, "\tif (__builtin_expect(__n == __cap, 0)) __flush();")?;
+    writeln!(w, "\tstruct __Rec *r = __buf + __n++; r->tsc = __now(); r->ref = ref; r->block = (unsigned)(a >> {log2b});")?;
+    writeln!(w, "}}")?;
+    Ok(())
+}
+
+fn emit_threaded_main<W: Write>(w: &mut W, threads: usize) -> Result<()> {
+    writeln!(w, r#"
+struct __Arg {{ unsigned tid; int count; unsigned long n; struct __Rec *buf; }};
+static void *__run(void *p) {{
+	struct __Arg *a = (struct __Arg *)p;
+	cpu_set_t set; CPU_ZERO(&set); CPU_SET(a->tid % {threads}u, &set);
+	pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+	__buf = a->buf; __n = 0; __cap = a->n + 1; __seqf = 0;
+	__kernel(a->tid, a->count);
+	a->n = __n;
+	return 0;
+}}
+int main(int argc, char **argv) {{
+	if (argc < 2) {{ fprintf(stderr, "usage: %s <output prefix> [--no-seq]\n", argv[0]); return 2; }}
+	int want_seq = !(argc > 2 && strcmp(argv[2], "--no-seq") == 0);
+	struct __Arg args[{threads}]; pthread_t th[{threads}];
+	// pass 1: count accesses per thread, so pass 2 never reallocates
+	for (unsigned t = 0; t < {threads}u; t++) {{ args[t].tid = t; args[t].count = 1; args[t].n = 0; args[t].buf = 0; pthread_create(&th[t], 0, __run, &args[t]); }}
+	for (unsigned t = 0; t < {threads}u; t++) pthread_join(th[t], 0);
+	for (unsigned t = 0; t < {threads}u; t++) {{
+		args[t].buf = (struct __Rec *)malloc((args[t].n + 1) * sizeof(struct __Rec));
+		if (!args[t].buf) {{ fprintf(stderr, "cannot allocate %lu records for thread %u\n", args[t].n, t); return 1; }}
+		memset(args[t].buf, 0, (args[t].n + 1) * sizeof(struct __Rec)); // touch pages before timing
+		args[t].count = 0;
+	}}
+	// pass 2: run and record
+	unsigned long long t0 = __now();
+	for (unsigned t = 0; t < {threads}u; t++) pthread_create(&th[t], 0, __run, &args[t]);
+	for (unsigned t = 0; t < {threads}u; t++) pthread_join(th[t], 0);
+	unsigned long long t1 = __now();
+	char path[4096];
+	snprintf(path, sizeof path, "%s.meta", argv[1]);
+	FILE *meta = fopen(path, "w"); if (!meta) {{ perror(path); return 1; }}
+	fprintf(meta, "threads %u\nchunk %ld\nblock %lu\nticks %llu\n", {threads}u, __chunk, __BLOCK, t1 - t0);
+	for (unsigned k = 0; k < __NARR; k++) fprintf(meta, "array %s %lu %lu\n", __ARR_NAME[k], __ARR_OFF[k], __ARR_BYTES[k]);
+	for (unsigned r = 0; r < __NREF; r++) fprintf(meta, "ref %u %s\n", r, __REF_ARRAY[r]);
+	for (unsigned t = 0; t < {threads}u; t++) {{
+		snprintf(path, sizeof path, "%s.%u", argv[1], t);
+		FILE *f = fopen(path, "wb"); if (!f) {{ perror(path); return 1; }}
+		fwrite(args[t].buf, sizeof(struct __Rec), args[t].n, f); fclose(f);
+		fprintf(meta, "thread %u records %lu\n", t, args[t].n);
+		free(args[t].buf);
+	}}
+	// pass 3 (optional): the same nest sequentially, streamed to <prefix>.seq,
+	// for the sequential reuse interval of the data the parallel run shared.
+	if (want_seq) {{
+		snprintf(path, sizeof path, "%s.seq", argv[1]);
+		FILE *f = fopen(path, "wb"); if (!f) {{ perror(path); return 1; }}
+		__seq = 1; __seqf = f; __cap = 1ul << 20; __n = 0;
+		__buf = (struct __Rec *)malloc(__cap * sizeof(struct __Rec));
+		if (!__buf) {{ fprintf(stderr, "cannot allocate the sequential buffer\n"); return 1; }}
+		__kernel(0, 0);
+		__flush(); fclose(f); free(__buf);
+		fprintf(meta, "sequential 1\n");
+	}}
+	fclose(meta);
+	return 0;
+}}"#)?;
+    Ok(())
+}
+
+fn emit_hash_preamble<W: Write>(
+    w: &mut W,
+    declared: &[GlobalArrayDeclaration],
+    accessed: &[String],
+    block_size: usize,
+) -> Result<()> {
+    let (offsets, next) = logical_layout("--hash", declared, accessed, block_size)?;
+    let block = block_size as u64;
+    let log2b = block.trailing_zeros();
+    let total_blocks = (next >> log2b).max(1);
+    writeln!(
+        w,
+        "\n// --hash: uniform set-index permutation over {total_blocks} logical blocks"
+    )?;
+    for (name, off) in &offsets {
+        writeln!(w, "static const unsigned long __OFF_{name} = {off}UL;")?;
+    }
+    // k-bit domain of the permutation; low bits are the (hashed) set index.
+    // Force-inlined pure register arithmetic: a call would push a return
+    // address and any spill would touch the stack, and cachegrind counts
+    // both as data references. The chain keeps <= 3 values live.
+    let (_, mask) = emit_perm(w, total_blocks)?;
+    let arena = (mask + 1) << log2b;
+    writeln!(
+        w,
+        "alignas(4096) static volatile unsigned char __ARENA[{arena}UL];"
+    )?;
     writeln!(
         w,
         "static inline __attribute__((always_inline)) void __access(unsigned long a) {{"
@@ -765,7 +1202,10 @@ fn collect_allocs(func: OperationRef) -> anyhow::Result<Vec<GlobalArrayDeclarati
 /// makes valgrind refuse to run, and a silently-recorded zero row is worse
 /// than a loud failure.
 fn check_cache_geometry(name: &str, size: usize, assoc: usize, block: usize) {
-    assert!(assoc > 0 && block > 0, "{name} cache: assoc and block must be > 0");
+    assert!(
+        assoc > 0 && block > 0,
+        "{name} cache: assoc and block must be > 0"
+    );
     let denom = assoc * block;
     assert!(
         size % denom == 0,
@@ -801,8 +1241,23 @@ fn main() {
     }
     let mut global_arrays = extract_global_arrays(&module).unwrap();
     global_arrays.extend(extract_func_alloc_arrays(&module).unwrap());
+    let row_align = |arrays: &mut Vec<GlobalArrayDeclaration>| {
+        assert!(args.row_align >= 1, "--row-align must be >= 1");
+        for array in arrays.iter_mut() {
+            if let Some(last) = array.size.last_mut() {
+                *last = last.div_ceil(args.row_align) * args.row_align;
+            }
+        }
+    };
+    row_align(&mut global_arrays);
+    // Every array starts on a D1 block boundary. The analytical model tiles
+    // each array into blocks from its own base, and the logical layout used
+    // by --hash and the trace generator does the same; without this, clang
+    // would only 16-byte-align the globals and a row could straddle one
+    // extra line.
+    let align = args.d1_block_size.max(args.ll_block_size);
     for array in &global_arrays {
-        write!(program_file, "double {}[", array.name).unwrap();
+        write!(program_file, "alignas({align}) double {}[", array.name).unwrap();
         for (i, dim) in array.size.iter().enumerate() {
             if i > 0 {
                 write!(program_file, "][").unwrap();
@@ -813,10 +1268,16 @@ fn main() {
     }
     if let Ok(attr) = module.as_operation().attribute("simulation.dims") {
         let string = attr.to_string();
-        let dims_arrays = parse_simulation_dims(string.trim().trim_matches('"')).unwrap();
+        let mut dims_arrays = parse_simulation_dims(string.trim().trim_matches('"')).unwrap();
+        row_align(&mut dims_arrays);
         for array in &dims_arrays {
             // volatile, matching the declarations legacy prologues carried
-            write!(program_file, "volatile double {}[", array.name).unwrap();
+            write!(
+                program_file,
+                "alignas({align}) volatile double {}[",
+                array.name
+            )
+            .unwrap();
             for (i, dim) in array.size.iter().enumerate() {
                 if i > 0 {
                     write!(program_file, "][").unwrap();
@@ -829,34 +1290,97 @@ fn main() {
     } else {
         trace!("No simulation.dims found");
     }
-    if args.hash {
+    check_access_ranks(target_tree, &global_arrays).unwrap();
+    // `--hash` with `--emit-trace-program` records permuted block addresses,
+    // giving Dinero IV the same uniform set mapping cachegrind gets.
+    let mode = match (args.hash, args.emit_trace_program.is_some(), args.emit_parallel_trace_program.is_some()) {
+        (_, _, true) => AccessMode::Threaded,
+        (_, true, _) => AccessMode::Trace,
+        (true, false, _) => AccessMode::Hashed,
+        (false, false, _) => AccessMode::Store,
+    };
+    if mode != AccessMode::Store {
         assert!(
             args.d1_block_size == args.ll_block_size,
-            "--hash requires equal D1/LL block sizes (got {} and {})",
+            "--hash/--emit-trace-program require equal D1/LL block sizes (got {} and {})",
             args.d1_block_size,
             args.ll_block_size
         );
         assert!(
             args.d1_block_size.is_power_of_two() && args.d1_block_size <= 4096,
-            "--hash requires a power-of-two block size <= 4096"
+            "--hash/--emit-trace-program require a power-of-two block size <= 4096"
         );
         let mut accessed = Vec::new();
         collect_accessed_arrays(target_tree, &mut accessed);
-        emit_hash_preamble(
-            &mut program_file,
-            &global_arrays,
-            &accessed,
-            args.d1_block_size,
-        )
-        .unwrap();
+        if mode == AccessMode::Hashed {
+            emit_hash_preamble(&mut program_file, &global_arrays, &accessed, args.d1_block_size)
+                .unwrap();
+        } else if mode == AccessMode::Threaded {
+            emit_threaded_preamble(
+                &mut program_file,
+                &global_arrays,
+                &accessed,
+                args.d1_block_size,
+                args.threads,
+                args.chunk,
+            )
+            .unwrap();
+        } else {
+            emit_trace_preamble(
+                &mut program_file,
+                &global_arrays,
+                &accessed,
+                args.d1_block_size,
+                args.hash,
+            )
+            .unwrap();
+        }
     }
-    let emitter = CProgramEmitter::new(program_file, args.hash);
+    let emitter = CProgramEmitter::new(program_file, mode, args.hash);
     emitter.emit(target_tree).unwrap();
+    if mode == AccessMode::Threaded {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&program_path).unwrap();
+        emit_threaded_main(&mut f, args.threads).unwrap();
+    }
     info!("C program emitted:{}", {
         std::fs::read_to_string(&program_path).unwrap()
     });
+    if let Some(dump) = &args.dump_program {
+        std::fs::copy(&program_path, dump).expect("Failed to write --dump-program");
+    }
+    if let Some(exe) = &args.emit_parallel_trace_program {
+        let status = std::process::Command::new("clang++")
+            .arg(&program_path)
+            .arg("-o")
+            .arg(exe)
+            .args(["-O2", "-pthread"])
+            .current_dir(workdir.path())
+            .status()
+            .expect("Failed to compile threaded trace program");
+        assert!(status.success(), "clang++ failed to build the threaded trace program");
+        info!("threaded trace program written to {}", exe.display());
+        return;
+    }
+    if let Some(trace_exe) = &args.emit_trace_program {
+        // Hosted build: the generator only does address arithmetic and
+        // buffered stdout writes, so no stackless/freestanding tricks apply.
+        let status = std::process::Command::new("clang++")
+            .arg(&program_path)
+            .arg("-o")
+            .arg(trace_exe)
+            .args(["-O2"])
+            .current_dir(workdir.path())
+            .status()
+            .expect("Failed to compile trace generator");
+        assert!(
+            status.success(),
+            "clang++ failed to build the trace generator"
+        );
+        info!("trace generator written to {}", trace_exe.display());
+        return;
+    }
     let output_path = workdir.path().join("test.exe");
-    std::process::Command::new("clang++")
+    let status = std::process::Command::new("clang++")
         .arg(&program_path)
         .arg("-o")
         .arg(&output_path)
@@ -865,16 +1389,22 @@ fn main() {
             "-nostdlib",
             "-fno-stack-protector",
             "-fno-pic",
-            // -Os starves the register allocator once --hash adds the
-            // permutation arithmetic, spilling to the stack — and cachegrind
-            // counts every spill as a data reference. -O2 keeps the access
-            // path stackless.
-            if args.hash { "-O2" } else { "-Os" },
+            // -Os starves the register allocator (with --hash's permutation
+            // arithmetic, and on plain nests deeper than ~5 loops), spilling
+            // to the stack — and cachegrind counts every spill as a data
+            // reference. -O2 keeps the access path stackless: the emitted
+            // program then has exactly the loop nest's references plus the
+            // handful of stack references of `_start` itself.
+            "-O2",
             "-ffreestanding",
         ])
         .current_dir(workdir.path())
         .status()
         .expect("Failed to compile C program");
+    assert!(
+        status.success(),
+        "clang++ failed to build the simulated program"
+    );
     let manager = r2d2_sqlite::SqliteConnectionManager::file(&args.database);
     let pool = r2d2::Pool::new(manager).unwrap();
     pool.get()
@@ -922,7 +1452,9 @@ fn main() {
         .unwrap()
         .to_string_lossy()
         .to_string();
-    let range = if args.batched {
+    let range = if let Some(sizes) = &args.cache_sizes {
+        sizes.clone()
+    } else if args.batched {
         if let Some(associativity) = args.d1_associativity {
             let factor = args.d1_block_size * associativity;
             let mut cache_sizes = vec![];
@@ -943,12 +1475,14 @@ fn main() {
         vec![args.d1_cache_size]
     };
     let cool_down = CoolDown {
-        flag: AtomicBool::new(false),
+        flag: AtomicBool::new(args.no_cooldown),
         finished: AtomicBool::new(false),
         components: Mutex::new(Components::new_with_refreshed_list()),
     };
     std::thread::scope(|s| {
-        s.spawn(|| cool_down.monitor_loop());
+        if !args.no_cooldown {
+            s.spawn(|| cool_down.monitor_loop());
+        }
         range.into_par_iter().progress().for_each(|cache_size| {
             cool_down.wait();
             let associativity = args

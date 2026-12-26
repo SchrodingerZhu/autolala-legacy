@@ -891,11 +891,29 @@ pub fn count_reuse_windows<'a>(
     let started = std::time::Instant::now();
     let has_restrict = restrict.is_some();
     let bar = progress(parts.len(), "windows");
-    let counted: Vec<Result<(String, String)>> = (0..parts.len())
-        .into_par_iter()
-        .progress_with(bar.clone())
-        .map(|index| count_reuse_window_in_worker(&exe, &dir, index, has_restrict))
-        .collect();
+    // Use a private Rayon pool rather than touching the global pool: unlicensed
+    // Symbolica later calls `ThreadPoolBuilder::build_global()` and panics if
+    // the global Rayon pool has already been initialized.
+    let worker_threads = std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1)
+        })
+        .min(parts.len().max(1));
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(worker_threads)
+        .build()?;
+    let counted: Vec<Result<(String, String)>> = pool.install(|| {
+        (0..parts.len())
+            .into_par_iter()
+            .progress_with(bar.clone())
+            .map(|index| count_reuse_window_in_worker(&exe, &dir, index, has_restrict))
+            .collect()
+    });
     bar.finish_and_clear();
     let _ = std::fs::remove_dir_all(&dir);
     info!("windows: built and counted the parts in {:.3}s", started.elapsed().as_secs_f64());

@@ -1,0 +1,2 @@
+dinero/build/*
+!dinero/build/*.cxx

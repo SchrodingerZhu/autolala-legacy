@@ -11,6 +11,7 @@ use raffine::{DominanceInfo, tree::Tree};
 use std::num::NonZero;
 use std::{collections::HashMap, io::Read, path::PathBuf};
 use tracing::{debug, error, info};
+mod demo_dump;
 mod isl;
 mod parallel;
 mod polygeist;
@@ -209,6 +210,10 @@ struct Options {
     /// .c/.cc/.cpp/.cxx. Requires --input (cgeist reads a file).
     #[arg(long)]
     c_input: bool,
+
+    /// Dump live intermediate derivation artifacts as JSON for step-by-step inspection.
+    #[arg(long)]
+    dump_steps: Option<PathBuf>,
 }
 
 impl Options {
@@ -444,6 +449,7 @@ fn main_entry() -> anyhow::Result<()> {
             }
             context.bcontext().set_max_operations(*max_operations);
             isl::configure_counting(barvinok_arg, *max_operations);
+            let mlir_parse_started = std::time::Instant::now();
             let (source, from_c) = obtain_mlir_source(&options, &mut reader)?;
             if from_c {
                 context.mcontext().set_allow_unregistered_dialects(true);
@@ -457,6 +463,9 @@ fn main_entry() -> anyhow::Result<()> {
             let dom = DominanceInfo::new(&module);
             let tree = extract_target(&module, &options, context, &dom)?;
             debug!("Extracted tree: {}", tree);
+            let mlir_parse_ms = mlir_parse_started.elapsed().as_secs_f64() * 1000.0;
+            let dump_input_mlir = options.dump_steps.as_ref().map(|_| source.clone());
+            let dump_extracted_tree = options.dump_steps.as_ref().map(|_| format!("{tree}"));
             let (max_param, _) = utils::get_max_param_ivar(tree)?;
             // Everything from here to the reuse counts is the symbolic
             // derivation; it is timed as one phase, split across this
@@ -472,6 +481,7 @@ fn main_entry() -> anyhow::Result<()> {
                     .set_constant_si(-bound)?;
                 space = space.add_constraint(constraint)?;
             }
+            let dump_ts_raw = options.dump_steps.as_ref().map(|_| format!("{space:?}"));
             if *infinite_repeat {
                 // Run-twice method: instead of a symbolic repeat count R
                 // (whose portions needed L'Hôpital limits), materialize one
@@ -565,6 +575,9 @@ fn main_entry() -> anyhow::Result<()> {
             }
             let access_map = isl::ensure_map_domain_name(access_map)?;
             let access_map = access_map.intersect_domain(space.clone())?;
+            let isl_spaces_ms = lowering_started.elapsed().as_secs_f64() * 1000.0;
+            let dump_ts_final = options.dump_steps.as_ref().map(|_| format!("{space:?}"));
+            let dump_access_map = options.dump_steps.as_ref().map(|_| format!("{access_map:?}"));
 
             if let Some((spec, thread_dim)) = &parallel_spec {
                 let short_bound = match short_ri_bound {
@@ -647,6 +660,7 @@ fn main_entry() -> anyhow::Result<()> {
                 return Ok(());
             }
 
+            let barvinok_started = std::time::Instant::now();
             let phase = std::time::Instant::now();
             let step = std::time::Instant::now();
             let (gt, lt, ge) = isl::spun("orders", || -> anyhow::Result<_> {
@@ -690,8 +704,12 @@ fn main_entry() -> anyhow::Result<()> {
             // pinned timing mode) the workers would only add spawn and
             // re-parse cost, so the single-context chain is used; setting
             // `ANALYZER_SERIAL_RELATION=1` forces it.
-            let serial = std::env::var_os("ANALYZER_SERIAL_RELATION").is_some()
-                || rayon::current_num_threads() == 1;
+            let serial = options.dump_steps.is_some()
+                || std::env::var_os("ANALYZER_SERIAL_RELATION").is_some()
+                || std::env::var("RAYON_NUM_THREADS")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    == Some(1);
             let (ri_support, ri_values) = if serial {
                 let step = std::time::Instant::now();
                 let (ri, ri_support) = isl::spun("windows", || -> anyhow::Result<_> {
@@ -722,6 +740,28 @@ fn main_entry() -> anyhow::Result<()> {
             let phase = std::time::Instant::now();
             let raw_distro = processor.get_distribution()?;
             info!("derivation: distribution sliced in {:.3}s", phase.elapsed().as_secs_f64());
+            let barvinok_ms = barvinok_started.elapsed().as_secs_f64() * 1000.0;
+            if let Some(dump_path) = &options.dump_steps {
+                demo_dump::write_derivation_dump(
+                    dump_path,
+                    demo_dump::DumpInputs {
+                        input_mlir: dump_input_mlir.unwrap_or_default(),
+                        extracted_tree: dump_extracted_tree.unwrap_or_default(),
+                        timestamp_space_raw: dump_ts_raw.unwrap_or_default(),
+                        timestamp_space_final: dump_ts_final.unwrap_or_default(),
+                        access_map: dump_access_map.unwrap_or_default(),
+                        infinite_repeat: *infinite_repeat,
+                        block_size: *block_size,
+                        associativity: options.associativity.get(),
+                        mlir_parse_ms,
+                        isl_spaces_ms,
+                        barvinok_ms,
+                    },
+                    &raw_distro,
+                    &space_count,
+                )?;
+                info!("Derivation step dump saved to {}", dump_path.display());
+            }
             if let Some(path) = save_distro {
                 isl::save_all_dist_items(&raw_distro, space_count.clone(), path)?;
                 info!("Raw distribution saved to {}", path.display());

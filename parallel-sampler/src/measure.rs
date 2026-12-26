@@ -13,7 +13,7 @@
 
 use std::num::NonZero;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::address::DataId;
@@ -109,6 +109,10 @@ struct GlobalEntry {
     tid: u32,
     /// Position of this datum's marker in the reuse-distance index.
     slot: u32,
+    /// Bit `t` is set once thread `t` has touched the datum (up to 64
+    /// threads). Its population count is the datum's sharing degree, the
+    /// quantity the model summarises as `mean_sharing_degree`.
+    threads: u64,
 }
 
 /// Exact LRU reuse distance: the number of *distinct* data touched since a
@@ -227,6 +231,11 @@ pub struct Sampler {
     cold_accesses: u64,
     distance: Option<ReuseDistance>,
     overflowed: bool,
+    /// When set, only reuses of these data enter the histograms (the joint
+    /// table, `cri`, `pri`). Used by the second, sequential pass that measures
+    /// the original sequential reuse interval of the data a parallel run
+    /// found to be shared.
+    data_filter: Option<FxHashSet<DataId>>,
 }
 
 impl Sampler {
@@ -246,7 +255,48 @@ impl Sampler {
             cold_accesses: 0,
             distance: track_distance.then(ReuseDistance::new),
             overflowed: false,
+            data_filter: None,
         }
+    }
+
+    /// Restrict the histograms to reuses of `data` (see `data_filter`).
+    pub fn with_data_filter(mut self, data: FxHashSet<DataId>) -> Self {
+        self.data_filter = Some(data);
+        self
+    }
+
+    /// The data touched by at least two threads.
+    pub fn shared_data(&self) -> FxHashSet<DataId> {
+        self.global_last
+            .iter()
+            .filter(|(_, entry)| entry.threads.count_ones() >= 2)
+            .map(|(datum, _)| *datum)
+            .collect()
+    }
+
+    /// The data touched by exactly one thread.
+    pub fn private_data(&self) -> FxHashSet<DataId> {
+        self.global_last
+            .iter()
+            .filter(|(_, entry)| entry.threads.count_ones() == 1)
+            .map(|(datum, _)| *datum)
+            .collect()
+    }
+
+    /// `(sharing degree, number of data)` over every datum touched by at least
+    /// two threads: the measured counterpart of the model's sharing-degree
+    /// distribution.
+    pub fn sharing_degrees(&self) -> Vec<(u32, u64)> {
+        let mut histogram: FxHashMap<u32, u64> = FxHashMap::default();
+        for entry in self.global_last.values() {
+            let degree = entry.threads.count_ones();
+            if degree >= 2 {
+                *histogram.entry(degree).or_default() += 1;
+            }
+        }
+        let mut items: Vec<(u32, u64)> = histogram.into_iter().collect();
+        items.sort_unstable();
+        items
     }
 
     /// Records one access from thread `tid`.
@@ -282,12 +332,14 @@ impl Sampler {
             None => u32::MAX,
         };
 
+        let threads = previous.map_or(0, |entry| entry.threads) | (1u64 << (tid & 63));
         self.global_last.insert(
             access.data,
             GlobalEntry {
                 time: self.clock,
                 tid,
                 slot,
+                threads,
             },
         );
 
@@ -310,6 +362,13 @@ impl Sampler {
                 Sharing::Private => stats.private_reuses += 1,
                 Sharing::Shared => stats.shared_reuses += 1,
             }
+        }
+
+        if let Some(filter) = &self.data_filter
+            && !filter.contains(&access.data)
+        {
+            self.maybe_compact();
+            return;
         }
 
         let cri = self.clock - entry.time;

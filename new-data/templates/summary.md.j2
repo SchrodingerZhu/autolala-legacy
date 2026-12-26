@@ -1,0 +1,165 @@
+# Miss-ratio accuracy, fully associative LRU — regenerated data set
+
+Everything in this directory is produced by `scripts/run-all.sh` from the
+kernels in `kernels/` (repository state `{{ git }}`); this file is rendered by
+`scripts/50-summarize.py` from `templates/summary.md.j2`, so the numbers below
+are the numbers in `tables/`. Nothing is hand-edited.
+
+## What was measured
+
+* **Kernels.** {{ env.einsum | length }} Einsum tensor-contraction kernels
+  ({{ env.einsum | join(", ") }}) and {{ env.polybench | length }} PolyBench
+  kernels ({{ env.polybench | join(", ") }}); see `kernels/README.md` for the
+  provenance of every file. Two sources of run-to-run noise, both far below
+  the errors reported: the analyzer's curves differ by up to ~1e-5 in miss
+  ratio between derivations (floating-point summation order), and Cachegrind
+  counts differ by ±1 miss (the wrapper's single stack reference hits or
+  misses depending on the run's stack address). A clean end-to-end re-run
+  reproduced every simulated miss count of PolyBench and every Dinero count
+  exactly, and the Einsum Cachegrind counts to ±1.
+* **Cache.** Fully associative LRU, {{ block }}-byte lines (8 doubles), write-allocate.
+  The associativity study lives in its own section of the paper and is not
+  repeated here.
+* **Prediction.** `analyzer {{ env.analyzer_flags }}` per kernel, giving a
+  miss-ratio curve as a step function of the cache size in lines. It is
+  evaluated at a size C as the value of the step containing C.
+* **Layout.** Every array starts on a line and every row is padded to a
+  whole number of lines (`--row-align 8`), which is the layout the model
+  assumes (its curve does not depend on memref shapes); the Einsum sources
+  pad their trailing dimensions to 72/24 for the same reason. The packed
+  PolyBench layout is simulated separately (table below).
+* **Cachegrind** ({{ valgrind }}). `cachegrind-runner` transpiles each loop
+  nest to a stackless C++ program (one volatile store per access, `{{ clang }}`
+  at `-O2`) and runs it once per size on the grid
+  {{ human(env.cg_sizes[0]) }} … {{ human(env.max_dense) }} at four points per
+  octave, then powers of two to {{ human(env.max_cache) }}
+  ({{ env.cg_sizes | length }} sizes per kernel).
+* **Dinero IV** (d4-7). The same loop tree is emitted as a native generator
+  of the access sequence (logical byte offsets, Dinero binary records) and
+  piped into `dineroIV` once per power-of-two size
+  {{ human(env.d4_sizes[0]) }} … {{ human(env.d4_sizes[-1]) }}
+  ({{ env.d4_sizes | length }} sizes per kernel). Dinero only accepts
+  power-of-two sizes.
+* **Single-run floor.** The derivation uses `--infinite-repeat`: the first
+  touch of every line is an imaginary reuse of the previous repetition, so
+  the raw curve falls to 0 once the cache holds the footprint. A real run
+  pays those touches as cold misses, so the curve is clamped at
+  footprint / accesses ("cold floor" below) before comparison; that is the
+  only post-processing applied.
+* **Error.** |predicted − simulated miss ratio| in percentage points (pp) at
+  every simulated size; identical to |predicted − simulated misses| / accesses.
+  Data-movement prediction accuracy is 100 − error. Two ranges are reported:
+  every simulated size, and sizes ≥ 1 KiB (16 lines); below that the
+  continuous turning points of the model can misplace a cliff by a line.
+
+## Summary
+
+| suite | simulator | sizes | points | mean error (pp) | median (pp) | 90th pct (pp) | max (pp) | ≤ 1 pp | ≤ 0.1 pp |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+{% for s in summary %}
+| {{ s.suite }} | {{ s.simulator }} | {{ s.sizes }} | {{ s.n }} | {{ "%.3f" | format(s.mean) }} | {{ "%.3f" | format(s.median) }} | {{ "%.3f" | format(s.p90) }} | {{ "%.3f" | format(s.max) }} | {{ "%.0f" | format(100 * s.within_1pp) }}% | {{ "%.0f" | format(100 * s.within_0_1pp) }}% |
+{% endfor %}
+
+The two simulators see the same access sequence: at their common sizes the
+miss counts differ by at most
+{{ agreement | map(attribute="max_miss_diff") | max }} lines
+(Cachegrind additionally counts the {{ wrapper_refs | min }}–{{ wrapper_refs | max }}
+stack references of its `_start` wrapper), so the error against Dinero is
+reported only as a cross-check of the Cachegrind numbers.
+
+## Figures
+
+| file | content |
+|---|---|
+| `figures/mrc-main.pdf` | miss-ratio curves, 2 × 8 panels at text width: the 11 Einsum kernels and the 5 triangular PolyBench kernels (cholesky, lu, gramschmidt, symm, trmm); prediction (line + fill), Cachegrind (dots), Dinero IV (diamonds) |
+| `figures/mrc-appendix.pdf` | the same for the other 16 PolyBench kernels (appendix) |
+| `figures/polybench-heatmap.pdf` | PolyBench (full text width): simulated and predicted miss ratio at 512 B, 8 KiB, 48 KiB, 128 KiB and averaged over all 53 sizes; cells tinted by the error. The four sizes are representative points at which no kernel of either suite sits on a moving cliff (`tables/size-errors.csv`); the moving-cliff errors are stated explicitly in the per-kernel tables below (max error and where it occurs) and in the paper's cliff section, not in the main figure |
+| `figures/einsum-heatmap.pdf` | the same table for the Einsum kernels, single-column width (appendix) |
+| `figures/error-cdf.pdf` | distribution of the pointwise error over all Cachegrind points, per suite |
+
+## Per-kernel error against Cachegrind
+
+Mean over the {{ env.cg_sizes | length }} sizes; "max at" is the size of the
+worst point with the simulated → predicted miss ratio there.
+
+{% for suite in ["einsum", "polybench"] %}
+### {{ suite }}
+
+| kernel | accesses | footprint | cold floor | mean miss ratio | mean error (pp) | median (pp) | max (pp) | max at | ≤ 1 pp | ≥ 1 KiB: points | ≥ 1 KiB: mean (pp) | ≥ 1 KiB: max (pp) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|
+{% for e in errors if e.suite == suite and e.simulator == "cachegrind" %}
+| {{ e.kernel }} | {{ "{:,}".format(e.total_access) }} | {{ human_approx(models[suite ~ "/" ~ e.kernel].footprint_bytes) }} | {{ "%.2f" | format(e.cold_floor_pct) }}% | {{ "%.2f" | format(e.mean_sim_miss_pct) }}% | {{ "%.3f" | format(e.mae_pp) }} | {{ "%.3f" | format(e.median_pp) }} | {{ "%.2f" | format(e.max_pp) }} | {{ human(e.max_at_bytes) }} ({{ "%.1f" | format(e.max_at_sim_pct) }}% → {{ "%.1f" | format(e.max_at_model_pct) }}%) | {{ "%.0f" | format(100 * e.within_1pp) }}% | {{ e.window_points }} | {{ "%.3f" | format(e.mae_pp_window) }} | {{ "%.2f" | format(e.max_pp_window) }} |
+{% endfor %}
+{% endfor %}
+
+{% if packed %}
+## Layout: rows padded to lines vs packed (PolyBench, Cachegrind)
+
+The model treats rows as line-aligned; the main sweep simulates that layout
+(`--row-align 8`). The packed layout is the unpadded program (rows of 220
+doubles straddle lines). Mean error in pp over all sizes and over sizes ≥ 1 KiB.
+
+| kernel | aligned: mean | aligned: ≥ 1 KiB | packed: mean | packed: ≥ 1 KiB | packed: max |
+|---|---:|---:|---:|---:|---:|
+{% for r in packed %}
+| {{ r.kernel }} | {{ "%.3f" | format(r.aligned_mae) }} | {{ "%.3f" | format(r.aligned_window) }} | {{ "%.3f" | format(r.packed_mae) }} | {{ "%.3f" | format(r.packed_window) }} | {{ "%.2f" | format(r.packed_max) }} |
+{% endfor %}
+{% endif %}
+
+## Per-kernel error against Dinero IV (powers of two only)
+
+| suite | kernel | points | mean error (pp) | max (pp) | max at |
+|---|---|---:|---:|---:|---|
+{% for e in errors if e.simulator == "dinero" %}
+| {{ e.suite }} | {{ e.kernel }} | {{ e.points }} | {{ "%.3f" | format(e.mae_pp) }} | {{ "%.2f" | format(e.max_pp) }} | {{ human(e.max_at_bytes) }} |
+{% endfor %}
+
+## Simulator agreement (Cachegrind vs Dinero, common sizes)
+
+| suite | kernel | sizes | Cachegrind refs | Dinero refs | max miss-count difference | max ratio difference (pp) |
+|---|---|---:|---:|---:|---:|---:|
+{% for a in agreement %}
+| {{ a.suite }} | {{ a.kernel }} | {{ a.common_sizes }} | {{ "{:,}".format(a.cachegrind_refs) }} | {{ "{:,}".format(a.dinero_refs) }} | {{ a.max_miss_diff }} | {{ "%.4f" | format(a.max_ratio_diff_pp) }} |
+{% endfor %}
+
+## Einsum port validation (original C vs MLIR port, Cachegrind)
+
+`scripts/40-validate-ports.sh`: the C kernel from
+`analyzer/misc/einsum/constant_global/` compiled with `clang -O3` behind the
+same `_start` wrapper, versus the MLIR-derived program. The C build makes one
+call, whose return address and frame add four stack references.
+
+| kernel | cache | C refs | C misses | MLIR refs | MLIR misses | Δ refs | Δ misses |
+|---|---:|---:|---:|---:|---:|---:|---:|
+{% for v in validation %}
+| {{ v.kernel }} | {{ human(v.cache_bytes | int) }} | {{ "{:,}".format(v.c_total_access | int) }} | {{ "{:,}".format(v.c_misses | int) }} | {{ "{:,}".format(v.mlir_total_access | int) }} | {{ "{:,}".format(v.mlir_misses | int) }} | {{ (v.c_total_access | int) - (v.mlir_total_access | int) }} | {{ (v.c_misses | int) - (v.mlir_misses | int) }} |
+{% endfor %}
+
+## Cost
+
+| suite | kernel | analyzer wall (s) | turning points |
+|---|---|---:|---:|
+{% for suite in ["einsum", "polybench"] %}
+{% for k in env[suite] %}
+| {{ suite }} | {{ k }} | {{ "%.1f" | format(timing.get((suite, k), 0)) }} | {{ models[suite ~ "/" ~ k].turning_points if (suite ~ "/" ~ k) in models else "" }} |
+{% endfor %}
+{% endfor %}
+
+Simulation CPU time (sum over all points):
+{% for (suite, name), secs in sim_wall.items() | sort %}
+{{ suite }}/{{ name }} {{ "%.0f" | format(secs) }} s{{ "," if not loop.last else "." }}
+{% endfor %}
+
+## Reproducing
+
+```
+nix develop                     # analyzer/cachegrind-runner toolchain, valgrind, dineroIV, python
+cargo build --release -p analyzer -p cachegrind-runner
+new-data/scripts/run-all.sh     # ≈ 15 min on 32 cores; set SYMBOLICA_LICENSE to parallelize the analyzer
+```
+
+Stages can be run individually (`10-predict.sh`, `20-cachegrind.sh`,
+`25-cachegrind-packed.sh`, `30-dinero.sh`, `40-validate-ports.sh`,
+`50-summarize.py`, `60-plot.py`);
+`KERNELS_ONLY=<regex>` and `SUITES_ONLY=<suite>` restrict a stage, and
+`NEWDATA_OUT=<dir>` redirects all outputs.

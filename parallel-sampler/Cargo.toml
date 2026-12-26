@@ -7,6 +7,10 @@ edition = "2024"
 name = "psample"
 path = "src/main.rs"
 
+[[bin]]
+name = "psample-replay"
+path = "src/bin/replay.rs"
+
 [dependencies]
 raffine = { path = "../raffine" }
 denning = { path = "../denning" }

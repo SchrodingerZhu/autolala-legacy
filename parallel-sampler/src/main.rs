@@ -72,6 +72,11 @@ struct Options {
     #[arg(long)]
     no_reuse_distance: bool,
 
+    /// Skip the second, sequential pass that measures the original sequential
+    /// reuse interval of the shared data (parallel runs only).
+    #[arg(long)]
+    no_shared_sequential_ri: bool,
+
     /// Reuse values below this are histogrammed exactly; larger ones are
     /// binned logarithmically.
     #[arg(long, default_value = "256")]
@@ -197,9 +202,41 @@ fn main() -> Result<()> {
         seed: options.seed,
         binner: Binner::new(options.exact_below, options.bins_per_octave),
         track_distance: !options.no_reuse_distance,
+        data_filter: None,
     };
 
     let sampler = run(tree, &config)?;
+    // Second pass for parallel runs: the same nest sequentially, histogramming
+    // only the data the parallel run found to be shared. This is the original
+    // sequential reuse interval of shared data, which the model extracts
+    // statically and feeds to its racetrack law.
+    let sequential_shared = match options.parallel_loop_depth {
+        Some(_) if !options.no_shared_sequential_ri => {
+            let sequential = RunConfig {
+                threads: NonZero::new(1).unwrap(),
+                parallel_depth: None,
+                track_distance: false,
+                data_filter: Some(sampler.shared_data()),
+                ..config.clone()
+            };
+            Some(run(tree, &sequential)?)
+        }
+        _ => None,
+    };
+    // Third pass: the same interleaving (same seed) restricted to the private
+    // data, so the same-thread reuse interval of private data is measured
+    // without the reuses of shared data that happened to stay on one thread.
+    let private_replay = match options.parallel_loop_depth {
+        Some(_) if !options.no_shared_sequential_ri => {
+            let replay = RunConfig {
+                track_distance: false,
+                data_filter: Some(sampler.private_data()),
+                ..config.clone()
+            };
+            Some(run(tree, &replay)?)
+        }
+        _ => None,
+    };
     if sampler.overflowed() {
         tracing::warn!(
             "the reuse-distance index overflowed; the distance histogram is incomplete"
@@ -214,7 +251,13 @@ fn main() -> Result<()> {
         options.num_sets,
         &config,
     );
-    let report = Report::build(manifest, &sampler, table.memref_names().to_vec());
+    let report = Report::build(
+        manifest,
+        &sampler,
+        table.memref_names().to_vec(),
+        sequential_shared.as_ref(),
+        private_replay.as_ref(),
+    );
 
     let json = serde_json::to_string_pretty(&report)?;
     match &options.output {

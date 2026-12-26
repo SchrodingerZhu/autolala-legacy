@@ -72,8 +72,15 @@ impl MissRatioCurve {
             .unwrap()
             .tick_chars("◐◓◑◒ "),
         );
+        // Honour RAYON_NUM_THREADS so that many conversions can run side by
+        // side without each one claiming every core.
+        let threads = std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().unwrap().get());
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(std::thread::available_parallelism().unwrap().get())
+            .num_threads(threads)
             .build()
             .unwrap();
 

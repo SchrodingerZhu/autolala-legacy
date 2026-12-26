@@ -73,6 +73,8 @@ pub struct ReferenceTable {
     memrefs: FxHashMap<usize, MemrefKey>,
     names: Vec<String>,
     max_rank: usize,
+    /// Memref of each reference, indexed by reference number.
+    reference_memrefs: Vec<MemrefKey>,
 }
 
 impl ReferenceTable {
@@ -121,6 +123,8 @@ impl ReferenceTable {
                     slot.insert(MemrefKey(next_key));
                     self.names.push(name);
                 }
+                let memref = self.memrefs[&key];
+                self.reference_memrefs.push(memref);
                 Ok(())
             }
         }
@@ -138,6 +142,11 @@ impl ReferenceTable {
             Some(key) => Ok(*key),
             None => bail!("memref {memref} was not registered by the reference pre-pass"),
         }
+    }
+
+    /// Memref of reference `reference` (tree order), if it exists.
+    pub fn reference_memref(&self, reference: u32) -> Option<MemrefKey> {
+        self.reference_memrefs.get(reference as usize).copied()
     }
 
     /// Number of distinct static access sites.

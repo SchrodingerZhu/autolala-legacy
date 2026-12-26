@@ -85,8 +85,28 @@ pub struct Report {
     pub miss_ratio_curves: MissRatioCurves,
     pub per_reference: Vec<ReferenceStats>,
     pub memref_names: Vec<String>,
+    /// Measured sharing degree: how many distinct threads touched each datum
+    /// that at least two threads touched. Absent for sequential runs.
+    pub sharing_degree: Option<SharingDegree>,
+    /// Reuse-interval histogram of the shared data (as found by this run)
+    /// measured in a second, *sequential* pass over the same nest: the
+    /// "original sequential RI" the model's racetrack law starts from.
+    pub shared_sequential_reuse_interval: Option<Vec<Bucket>>,
+    /// Same-thread reuse-interval histogram of the *private* data (touched by
+    /// one thread only), from a third pass that replays the same interleaving
+    /// restricted to those data: the model's private-RI input.
+    pub private_same_thread_reuse_interval: Option<Vec<Bucket>>,
     /// Digest over the histograms; equal digests mean equal runs.
     pub digest: String,
+}
+
+/// Distribution of the number of distinct threads per shared datum.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SharingDegree {
+    pub shared_data: u64,
+    pub mean: f64,
+    /// `(degree, number of data)`.
+    pub histogram: Vec<(u32, u64)>,
 }
 
 impl Manifest {
@@ -118,7 +138,13 @@ impl Manifest {
 }
 
 impl Report {
-    pub fn build(manifest: Manifest, sampler: &Sampler, memref_names: Vec<String>) -> Self {
+    pub fn build(
+        manifest: Manifest,
+        sampler: &Sampler,
+        memref_names: Vec<String>,
+        sequential_shared: Option<&Sampler>,
+        private_replay: Option<&Sampler>,
+    ) -> Self {
         let binner = sampler.binner();
         let buckets = |histogram: &Histogram| {
             let mut items: Vec<Bucket> = histogram
@@ -165,6 +191,27 @@ impl Report {
             reuse_distance.as_deref(),
         );
 
+        let sharing_degree = manifest.parallel_depth.map(|_| {
+            let histogram = sampler.sharing_degrees();
+            let shared_data: u64 = histogram.iter().map(|(_, n)| *n).sum();
+            let mean = if shared_data > 0 {
+                histogram
+                    .iter()
+                    .map(|(degree, n)| f64::from(*degree) * *n as f64)
+                    .sum::<f64>()
+                    / shared_data as f64
+            } else {
+                0.0
+            };
+            SharingDegree {
+                shared_data,
+                mean,
+                histogram,
+            }
+        });
+        let shared_sequential_reuse_interval = sequential_shared.map(|s| buckets(s.cri()));
+        let private_same_thread_reuse_interval = private_replay.map(|s| buckets(s.pri()));
+
         Self {
             manifest,
             total_accesses: sampler.total_accesses(),
@@ -177,6 +224,9 @@ impl Report {
             miss_ratio_curves,
             per_reference: sampler.per_reference().to_vec(),
             memref_names,
+            sharing_degree,
+            shared_sequential_reuse_interval,
+            private_same_thread_reuse_interval,
             digest,
         }
     }

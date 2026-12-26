@@ -12,7 +12,6 @@ data/
 # Added by cargo
 
 /target
-Cargo.lock
 perf.data*
 flamegraph.svg
 *.sqlite
@@ -24,3 +23,34 @@ flamegraph.svg
 /*.png
 /*.svg
 result.txt
+result
+.direnv/
+new-data/tables/
+new-data/figures/
+new-data/cachegrind/
+new-data/dinero/
+new-data/predictions/
+new-data/validation/
+new-data/PRESENTATION.md
+new-data/WRITING-GUIDELINES.md
+new-data/ablation/
+new-data/associativity/figures/
+new-data/associativity/tables/
+new-data/associativity/predictions/
+new-data/associativity/dinero/
+new-data/associativity/cachegrind/
+new-data/cost/figures/
+new-data/cost/results/
+new-data/cost/build/
+new-data/hwcounters/figures/
+new-data/hwcounters/results/
+new-data/hwcounters/build/
+new-data/parallel-hw/figures/
+new-data/parallel-hw/tables/
+new-data/parallel-hw/traces/
+new-data/parallel-hw/raw/
+new-data/parallel-hw/MODIFICATION-INSTRUCTION.md
+**/__pycache__/
+*.pyc
+srcdoc.pdf
+ae-work/

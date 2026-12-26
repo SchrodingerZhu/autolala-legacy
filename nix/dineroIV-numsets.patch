@@ -1,0 +1,20 @@
+--- a/misc.c	2026-08-31 03:33:12.190182115 -0400
++++ b/misc.c	2026-08-31 03:33:25.256336737 -0400
+@@ -196,6 +196,17 @@
+ 
+ 			/* it looks ok, now initialize */
+ 			c->numsets = (1<<c->lg2size) / ((1<<c->lg2blocksize) * c->assoc);
++			/*
++			 * D4_NUMSETS overrides the derived set count so that
++			 * non-power-of-two capacities (12-way caches) can be
++			 * simulated: the set index is addr % numsets, which needs
++			 * no power of two; only the size option insists on one.
++			 */
++			{
++				const char *env = getenv ("D4_NUMSETS");
++				if (env != NULL && atoi (env) > 0)
++					c->numsets = atoi (env);
++			}
+ 
+ 			c->stack = calloc (c->numsets+((c->flags&D4F_CCC)!=0),
+ 					   sizeof(d4stackhead));
