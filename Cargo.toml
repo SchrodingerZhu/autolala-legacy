@@ -8,6 +8,7 @@ members = [
     "mrc",
     "assoc-conv",
     "parallel-sampler",
+    "ae-wizard",
 ]
 
 [profile.release]

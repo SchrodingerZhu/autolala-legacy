@@ -1,0 +1,131 @@
+# Multi-stage OCI Containerfile for AutoLALA ASPLOS '27 Artifact Evaluation.
+# Works with both Podman and Docker on x86_64 (linux/amd64) and aarch64 (linux/arm64).
+#
+# Build from the repository root:
+#   podman build -f container/Containerfile.ae -t autolala-ae:latest .
+#   docker build -f container/Containerfile.ae -t autolala-ae:latest .
+#
+# Launch interactive Ratatui TUI wizard:
+#   podman run -it --rm -v "$PWD/ae-work:/work" autolala-ae:latest
+#
+# Run non-interactive CLI subcommands:
+#   podman run --rm -v "$PWD/ae-work:/work" autolala-ae:latest env
+#   podman run --rm -v "$PWD/ae-work:/work" autolala-ae:latest --mode quick run fa-accuracy
+#   podman run --rm -v "$PWD/ae-work:/work" autolala-ae:latest compare fa-accuracy
+
+# ------------------------------------------------------------------ builder
+FROM docker.io/nixos/nix:latest AS builder
+
+ARG NIX_EXTRA_SUBSTITUTERS=""
+ARG NIX_EXTRA_TRUSTED_PUBLIC_KEYS=""
+
+RUN mkdir -p /etc/nix && { \
+      echo "experimental-features = nix-command flakes"; \
+      echo "filter-syscalls = false"; \
+      echo "sandbox = false"; \
+      echo "max-jobs = auto"; \
+      if [ -n "$NIX_EXTRA_SUBSTITUTERS" ]; then \
+        echo "extra-substituters = $NIX_EXTRA_SUBSTITUTERS"; \
+      fi; \
+      if [ -n "$NIX_EXTRA_TRUSTED_PUBLIC_KEYS" ]; then \
+        echo "extra-trusted-public-keys = $NIX_EXTRA_TRUSTED_PUBLIC_KEYS"; \
+      fi; \
+    } >> /etc/nix/nix.conf
+
+WORKDIR /src
+
+# Copy flake, Rust workspace, scripts, and clean reference assets explicitly so
+# generated local traces/databases (e.g. new-data/parallel-hw/traces) never
+# enter the build context of the container image.
+COPY flake.nix flake.lock Cargo.toml Cargo.lock rust-toolchain README.md /src/
+COPY .cargo /src/.cargo
+COPY nix /src/nix
+COPY scripts /src/scripts
+COPY container/entrypoint-ae.sh /src/container/entrypoint-ae.sh
+
+COPY raffine /src/raffine
+COPY analyzer /src/analyzer
+COPY denning /src/denning
+COPY cachegrind-runner /src/cachegrind-runner
+COPY mrc /src/mrc
+COPY assoc-conv /src/assoc-conv
+COPY parallel-sampler /src/parallel-sampler
+COPY ae-wizard /src/ae-wizard
+
+# Source scripts, MLIR kernels, C++ harnesses, and templates in new-data/ (no pre-generated data).
+COPY new-data/README.md /src/new-data/
+COPY new-data/scripts /src/new-data/scripts
+COPY new-data/kernels /src/new-data/kernels
+COPY new-data/templates /src/new-data/templates
+
+COPY new-data/associativity/README.md /src/new-data/associativity/README.md
+COPY new-data/associativity/scripts /src/new-data/associativity/scripts
+COPY new-data/associativity/templates /src/new-data/associativity/templates
+
+COPY new-data/cost/README.md /src/new-data/cost/README.md
+COPY new-data/cost/kernels /src/new-data/cost/kernels
+COPY new-data/cost/scripts /src/new-data/cost/scripts
+COPY new-data/cost/templates /src/new-data/cost/templates
+
+COPY new-data/hwcounters/README.md /src/new-data/hwcounters/README.md
+COPY new-data/hwcounters/programs /src/new-data/hwcounters/programs
+COPY new-data/hwcounters/scripts /src/new-data/hwcounters/scripts
+COPY new-data/hwcounters/templates /src/new-data/hwcounters/templates
+
+COPY new-data/parallel-hw/README.md /src/new-data/parallel-hw/README.md
+COPY new-data/parallel-hw/kernels /src/new-data/parallel-hw/kernels
+COPY new-data/parallel-hw/scripts /src/new-data/parallel-hw/scripts
+COPY new-data/parallel-hw/templates /src/new-data/parallel-hw/templates
+
+# Build the merged runtime rootfs directly from the Nix flake and stage ONLY
+# the runtime Nix store closure (no Rust compiler, LLVM dev headers, or Nix
+# daemon in the final image).
+RUN nix build --print-build-logs "path:/src#container.passthru.rootfs" -o /tmp/ae-rootfs \
+    && rootfs_store="$(readlink -f /tmp/ae-rootfs)" \
+    && mkdir -p /staging/nix/store \
+    && cp -a "$rootfs_store/." /staging/ \
+    && if [ -L /staging/var ]; then \
+         var_target="$(readlink -f /staging/var)"; \
+         rm /staging/var; \
+         mkdir -p /staging/var; \
+         cp -a "$var_target/." /staging/var/; \
+       fi \
+    && chmod u+w /staging /staging/var \
+    && mkdir -p /staging/tmp /staging/var/tmp /staging/work \
+    && chmod 1777 /staging/tmp /staging/var/tmp \
+    && chmod 0777 /staging/work \
+    && nix-store -qR "$rootfs_store" | while IFS= read -r store_path; do \
+         cp -a "$store_path" /staging/nix/store/; \
+       done
+
+# ------------------------------------------------------------------ runtime
+FROM scratch
+
+LABEL org.opencontainers.image.title="AutoLALA ASPLOS '27 Artifact Evaluation" \
+      org.opencontainers.image.description="Self-contained multi-arch Nix-built artifact evaluation container for AutoLALA (ASPLOS '27)" \
+      org.opencontainers.image.version="asplos27"
+
+COPY --from=builder /staging /
+
+ENV AUTOLALA_AE_ROOT=/opt/autolala \
+    AUTOLALA_AE_WORK_DIR=/work \
+    TERM=xterm-256color \
+    COLORTERM=truecolor \
+    SYMBOLICA_HIDE_BANNER=1 \
+    PATH=/usr/local/bin:/bin:/usr/bin \
+    TERMINFO_DIRS=/usr/share/terminfo \
+    FONTCONFIG_FILE=/etc/fonts/fonts.conf \
+    MPLCONFIGDIR=/tmp/matplotlib \
+    XDG_CACHE_HOME=/tmp/.cache \
+    HOME=/work \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt \
+    ANALYZER=/bin/analyzer \
+    RUNNER=/bin/cachegrind-runner \
+    ASSOC_CONV=/bin/assoc-conv \
+    REPLAY=/bin/psample-replay \
+    DINERO=/bin/dineroIV
+
+VOLUME ["/work"]
+WORKDIR /work
+
+ENTRYPOINT ["/usr/local/bin/entrypoint-ae.sh"]
