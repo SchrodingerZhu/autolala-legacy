@@ -18,7 +18,7 @@ use denning::MissRatioCurve;
 use serde::Deserialize;
 use indicatif::{ParallelProgressIterator, ProgressBar, ProgressStyle};
 use rayon::prelude::*;
-use symbolica::atom::{Atom, AtomView, Symbol};
+use symbolica::atom::{Atom, AtomView};
 use symbolica::parser::ParseSettings;
 
 #[derive(Deserialize)]
@@ -87,22 +87,19 @@ pub struct Instantiated {
 
 /// Variables of an expression bound to slots of a value vector, so a point
 /// is evaluated without any name lookup.
-struct Slots(HashMap<Symbol, usize>);
+struct Slots(HashMap<String, usize>);
 
 impl Slots {
     fn new() -> Self {
         Slots(HashMap::new())
     }
-    fn slot(&mut self, symbol: Symbol) -> usize {
+    fn slot(&mut self, name: &str) -> usize {
         let next = self.0.len();
-        *self.0.entry(symbol).or_insert(next)
+        *self.0.entry(name.to_string()).or_insert(next)
     }
     /// The slot of the variable called `name`, if the expressions use it.
     fn by_name(&self, name: &str) -> Option<usize> {
-        self.0
-            .iter()
-            .find(|(symbol, _)| symbol.get_stripped_name() == name)
-            .map(|(_, slot)| *slot)
+        self.0.get(name).copied()
     }
 }
 
@@ -161,17 +158,14 @@ pub fn instantiate(
     // is checked against it in the tests.
     let use_isl_points = std::env::var_os("MRC_ISL_POINTS").is_some();
     let started = Instant::now();
-    let jobs: Vec<PieceJob<'_>> = dist
+    // Without a license, symbolica runs on one thread only: compile every
+    // expression here, so that the workers below see plain data.
+    let jobs = dist
         .items
         .iter()
-        .flat_map(|item| {
-            item.pieces.iter().map(move |piece| PieceJob {
-                value: &item.value,
-                count: &piece.count,
-                domain: &piece.domain,
-            })
-        })
-        .collect();
+        .flat_map(|item| item.pieces.iter().map(move |piece| (item, piece)))
+        .map(|(item, piece)| PieceJob::compile(&item.value, piece))
+        .collect::<Result<Vec<_>>>()?;
     let bar = ProgressBar::new(jobs.len() as u64).with_style(
         ProgressStyle::with_template("{msg} {bar:40} {pos}/{len} pieces ({elapsed})")
             .expect("valid template"),
@@ -181,11 +175,14 @@ pub fn instantiate(
     // each task opens its own, and everything after extraction is plain
     // data. Results are collected in piece order and merged sequentially,
     // so the histogram does not depend on the thread count.
-    let counted: Vec<Result<PieceHistogram>> = jobs
-        .par_iter()
-        .progress_with(bar.clone())
-        .map(|job| count_piece(job, values, use_isl_points))
-        .collect();
+    // The pool is private because symbolica configures the global one.
+    let pool = rayon::ThreadPoolBuilder::new().build()?;
+    let counted: Vec<Result<PieceHistogram>> = pool.install(|| {
+        jobs.par_iter()
+            .progress_with(bar.clone())
+            .map(|job| count_piece(job, values, use_isl_points))
+            .collect()
+    });
     bar.finish_and_clear();
     let mut histogram: HashMap<isize, f64> = HashMap::new();
     let mut points = 0usize;
@@ -217,9 +214,22 @@ pub fn instantiate(
 }
 
 struct PieceJob<'a> {
-    value: &'a str,
-    count: &'a str,
+    value: Expr,
+    count: Expr,
+    slots: Slots,
     domain: &'a str,
+}
+
+impl<'a> PieceJob<'a> {
+    fn compile(value: &str, piece: &'a SymbolicPiece) -> Result<Self> {
+        let mut slots = Slots::new();
+        Ok(PieceJob {
+            value: compile(parse_expr(value)?.as_view(), &mut slots),
+            count: compile(parse_expr(&piece.count)?.as_view(), &mut slots),
+            slots,
+            domain: &piece.domain,
+        })
+    }
 }
 
 struct PieceHistogram {
@@ -237,12 +247,6 @@ fn count_piece(
     values: &HashMap<String, i64>,
     use_isl_points: bool,
 ) -> Result<PieceHistogram> {
-    let value_atom = parse_expr(job.value)?;
-    let count_atom = parse_expr(job.count)?;
-    let mut slots = Slots::new();
-    let value_expr = compile(value_atom.as_view(), &mut slots);
-    let count_expr = compile(count_atom.as_view(), &mut slots);
-
     // Everything isl-related happens inside this context, which lives on
     // this thread only; what comes out is plain data.
     enum Extracted {
@@ -271,7 +275,7 @@ fn count_piece(
         let mut bound_dims = Vec::new();
         for i in 0..dims {
             if let Some(name) = space.get_dim_name(DimType::Out, i)?
-                && let Some(slot) = slots.by_name(name)
+                && let Some(slot) = job.slots.by_name(name)
             {
                 bound_dims.push((i as i32, slot));
             }
@@ -297,14 +301,14 @@ fn count_piece(
         Ok(Extracted::Points(points, bound_dims))
     })?;
 
-    let mut env_template = vec![0.0; slots.0.len()];
-    bind_params(&slots, values, &mut env_template);
+    let mut env_template = vec![0.0; job.slots.0.len()];
+    bind_params(&job.slots, values, &mut env_template);
     let scan = |coordinates: &[i64], env: &mut [f64], acc: &mut HashMap<isize, f64>, points: &mut usize, bound_dims: &[(i32, usize)]| -> Result<()> {
         for (dim, slot) in bound_dims {
             env[*slot] = coordinates[*dim as usize] as f64;
         }
-        let value = evaluate(&value_expr, env)?;
-        let count = evaluate(&count_expr, env)?;
+        let value = evaluate(&job.value, env)?;
+        let count = evaluate(&job.count, env)?;
         if count != 0.0 {
             *acc.entry(value.round() as isize).or_insert(0.0) += count;
             *points += 1;
@@ -416,7 +420,7 @@ fn compile(view: AtomView<'_>, slots: &mut Slots) -> Expr {
             Ok(value) => Expr::Num(value),
             Err(e) => Expr::Unsupported(e.to_string()),
         },
-        AtomView::Var(var) => Expr::Var(slots.slot(var.get_symbol())),
+        AtomView::Var(var) => Expr::Var(slots.slot(var.get_symbol().get_stripped_name())),
         AtomView::Fun(fun) => {
             let symbol = fun.get_symbol();
             if symbol.get_stripped_name() == "floor" && fun.get_nargs() == 1 {

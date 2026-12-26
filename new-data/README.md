@@ -1,9 +1,11 @@
-# Miss-ratio accuracy, fully associative LRU — regenerated data set
+# Miss-ratio accuracy, fully associative LRU
 
 Everything in this directory is produced by `scripts/run-all.sh` from the
 kernels in `kernels/` (repository state `d07ff86-dirty`); this file is rendered by
 `scripts/50-summarize.py` from `templates/summary.md.j2`, so the numbers below
-are the numbers in `tables/`. Nothing is hand-edited.
+are the numbers in `tables/`. Nothing is hand-edited. The repository contains the
+scripts and the kernels; the scripts write `tables/`, `figures/` and the raw data.
+To evaluate the artifact, use `AE_README.md` in the top directory.
 
 ## What was measured
 

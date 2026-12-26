@@ -1365,10 +1365,8 @@ impl<'a> QpolyConverter<'a> {
 /// Auto-naming by position is not safe on its own: `get_timestamp_space_impl`
 /// names a loop dimension after its *depth*, not its index, so `i3` can already
 /// belong to some other dimension by the time an unnamed one at index 3 needs a
-/// name. Two dimensions sharing a name is silently destructive rather than an
-/// error -- `evaluate_poly` builds a name-keyed map of dimension values, so the
-/// later duplicate overwrites the earlier one and every distribution value that
-/// mentions that name is then evaluated at the wrong coordinate.
+/// name. `evaluate_poly` looks dimension values up by name, so it cannot
+/// evaluate an expression when two dimensions share one.
 fn fresh_dim_name(taken: &mut std::collections::HashSet<String>, prefix: &str, start: u32) -> String {
     let mut index = start;
     loop {
@@ -1380,59 +1378,59 @@ fn fresh_dim_name(taken: &mut std::collections::HashSet<String>, prefix: &str, s
     }
 }
 
+/// Returns the dimensions that need a new name: the unnamed ones, and every
+/// repeat of a name after its first use. Repeats occur when sibling statements
+/// interleave loops and blocks differently, because aligning them takes each
+/// dimension's name from whichever statement supplies it.
+fn dims_to_rename(
+    taken: &mut std::collections::HashSet<String>,
+    names: impl IntoIterator<Item = Option<String>>,
+) -> Vec<u32> {
+    let mut rename = Vec::new();
+    for (index, name) in (0u32..).zip(names) {
+        if !name.is_some_and(|name| taken.insert(name)) {
+            rename.push(index);
+        }
+    }
+    rename
+}
+
+/// Gives every parameter and dimension of `set` a unique name.
 pub(crate) fn ensure_set_name<'a>(mut set: Set<'a>) -> Result<Set<'a>> {
-    let params = set.n_param()?;
-    let dims = set.n_dim()?;
     let mut taken = std::collections::HashSet::new();
-    for i in 0..params {
-        if let Some(name) = set.get_dim_name(DimType::Param, i)? {
-            taken.insert(name.to_string());
-        }
+    let mut renames = Vec::new();
+    for (ty, prefix, len) in [
+        (DimType::Param, "p", set.n_param()?),
+        (DimType::Out, "i", set.n_dim()?),
+    ] {
+        let names = (0..len)
+            .map(|i| Ok(set.get_dim_name(ty, i)?.map(str::to_string)))
+            .collect::<Result<Vec<_>>>()?;
+        renames.push((ty, prefix, dims_to_rename(&mut taken, names)));
     }
-    for i in 0..dims {
-        if let Some(name) = set.get_dim_name(DimType::Out, i)? {
-            taken.insert(name.to_string());
-        }
-    }
-    for i in 0..params {
-        if !set.has_dim_name(DimType::Param, i)? {
-            let name = fresh_dim_name(&mut taken, "p", i);
-            set = set.set_dim_name(DimType::Param, i, &name)?;
-        }
-    }
-    for i in 0..dims {
-        if !set.has_dim_name(DimType::Out, i)? {
-            let name = fresh_dim_name(&mut taken, "i", i);
-            set = set.set_dim_name(DimType::Out, i, &name)?;
+    for (ty, prefix, dims) in renames {
+        for i in dims {
+            let name = fresh_dim_name(&mut taken, prefix, i);
+            set = set.set_dim_name(ty, i, &name)?;
         }
     }
     Ok(set)
 }
 
+/// Gives every parameter and input dimension of `map` a unique name.
 pub(crate) fn ensure_map_domain_name<'a>(mut map: Map<'a>) -> Result<Map<'a>> {
-    let params = map.dim(DimType::Param)?;
-    let in_dims = map.dim(DimType::In)?;
     let mut taken = std::collections::HashSet::new();
-    for i in 0..params {
-        if let Some(name) = map.get_dim_name(DimType::Param, i)? {
-            taken.insert(name.to_string());
-        }
+    let mut renames = Vec::new();
+    for (ty, prefix) in [(DimType::Param, "p"), (DimType::In, "i")] {
+        let names = (0..map.dim(ty)?)
+            .map(|i| Ok(map.get_dim_name(ty, i)?.map(str::to_string)))
+            .collect::<Result<Vec<_>>>()?;
+        renames.push((ty, prefix, dims_to_rename(&mut taken, names)));
     }
-    for i in 0..in_dims {
-        if let Some(name) = map.get_dim_name(DimType::In, i)? {
-            taken.insert(name.to_string());
-        }
-    }
-    for i in 0..params {
-        if !map.has_dim_name(DimType::Param, i)? {
-            let name = fresh_dim_name(&mut taken, "p", i);
-            map = map.set_dim_name(DimType::Param, i, &name)?;
-        }
-    }
-    for i in 0..in_dims {
-        if !map.has_dim_name(DimType::In, i)? {
-            let name = fresh_dim_name(&mut taken, "i", i);
-            map = map.set_dim_name(DimType::In, i, &name)?;
+    for (ty, prefix, dims) in renames {
+        for i in dims {
+            let name = fresh_dim_name(&mut taken, prefix, i);
+            map = map.set_dim_name(ty, i, &name)?;
         }
     }
     Ok(map)
@@ -1682,7 +1680,6 @@ pub fn create_json_output<'a>(
     total: PiecewiseQuasiPolynomial<'a>,
     start_time: Instant,
 ) -> Result<String> {
-    let distribution = get_distro(dist, total.clone()).unwrap_or_default();
     // Every piece of the total, so a parameter range that admits empty loops
     // (a lower bound of 0 splits the count) is reported rather than refused.
     let mut total_pieces: Vec<(Poly, Set<'a>)> = Vec::new();
@@ -1694,6 +1691,13 @@ pub fn create_json_output<'a>(
         return Err(anyhow::anyhow!("no total count found"));
     }
     let n_program_params = total_pieces[0].1.n_param()?;
+    // A program with free parameters has no numeric curve until `mrc`
+    // instantiates it. Without parameters, a failure here is a real error.
+    let distribution = if n_program_params == 0 {
+        get_distro(dist, total.clone())?
+    } else {
+        Box::default()
+    };
     // The count piece's domain carries the free iterators as extra trailing
     // parameters; dropping them leaves a set over the program parameters that
     // can be intersected with the total's piece domains.
@@ -1821,4 +1825,24 @@ pub fn create_json_output<'a>(
     let json = serde_json::to_string(&result)
         .map_err(|e| anyhow::anyhow!("failed to serialize to JSON: {e}"))?;
     Ok(json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_dimension_names_become_unique() {
+        let context = barvinok::Context::new();
+        context.scope(|ctx| {
+            // isl reads both `t2` and `t2'` as a dimension named `t2`.
+            let set = Set::from_str(ctx, "{ [i0, t2, t2'] : 0 <= i0, t2, t2' <= 7 }").unwrap();
+            let set = ensure_set_name(set).unwrap();
+            let names = (0..3)
+                .map(|i| set.get_dim_name(DimType::Out, i).unwrap().unwrap().to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(names[..2], ["i0", "t2"]);
+            assert!(!names[..2].contains(&names[2]), "{names:?}");
+        });
+    }
 }

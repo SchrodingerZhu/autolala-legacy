@@ -37,11 +37,11 @@ impl DatasetId {
 
     pub const fn display_name(self) -> &'static str {
         match self {
-            Self::FaAccuracy => "1. Fully Associative Accuracy",
-            Self::Associativity => "2. Set-Associativity Scaling",
-            Self::Cost => "3. Analysis & Prediction Cost",
-            Self::ParallelHw => "4. Parallel Thread Scaling",
-            Self::HwCounters => "5. Hardware PMU Counters (X925)",
+            Self::FaAccuracy => "Fully associative accuracy",
+            Self::Associativity => "Set associativity",
+            Self::Cost => "Analysis time",
+            Self::ParallelHw => "Multithreaded kernels",
+            Self::HwCounters => "Hardware counters",
         }
     }
 
@@ -75,18 +75,14 @@ impl DatasetId {
         }
     }
 
-    pub const fn estimated_duration_hint(self, mode: RunMode) -> &'static str {
-        match (self, mode) {
-            (Self::FaAccuracy, RunMode::Quick) => "~30-60s (4 representative kernels)",
-            (Self::FaAccuracy, RunMode::Full) => "~10-20m (32 kernels, 53 Cachegrind + 17 Dinero sizes)",
-            (Self::Associativity, RunMode::Quick) => "~20-45s (4 kernels, 4/12-way)",
-            (Self::Associativity, RunMode::Full) => "~15-30m (32 kernels x 5 ways x 10 set counts)",
-            (Self::Cost, RunMode::Quick) => "~20-40s (smaller N range + prediction latency)",
-            (Self::Cost, RunMode::Full) => "~5-10m (full N scaling up to gemm 1024 / jacobi 4096)",
-            (Self::ParallelHw, RunMode::Quick) => "~30-90s (2 fast kernels: gesummv, jacobi_2d)",
-            (Self::ParallelHw, RunMode::Full) => "~10-25m (6 kernels x T={2,4,8}, high disk I/O)",
-            (Self::HwCounters, RunMode::Quick) => "~10-30s (native PMU on X925, else reference cross-check)",
-            (Self::HwCounters, RunMode::Full) => "~2-5m (all 32 kernels on X925, else reference cross-check)",
+    /// Other accepted spellings.
+    pub const fn aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::FaAccuracy => &["fa", "accuracy", "main"],
+            Self::Associativity => &["assoc"],
+            Self::Cost => &["scaling"],
+            Self::ParallelHw => &["parallel"],
+            Self::HwCounters => &["hw-counters", "pmu"],
         }
     }
 }
@@ -101,16 +97,16 @@ impl FromStr for DatasetId {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "fa-accuracy" | "fa" | "accuracy" | "main" => Ok(Self::FaAccuracy),
-            "associativity" | "assoc" => Ok(Self::Associativity),
-            "cost" | "scaling" => Ok(Self::Cost),
-            "parallel-hw" | "parallel" => Ok(Self::ParallelHw),
-            "hwcounters" | "hw-counters" | "pmu" => Ok(Self::HwCounters),
-            other => Err(format!(
-                "unknown dataset `{other}` (expected one of: fa-accuracy, associativity, cost, parallel-hw, hwcounters)"
-            )),
-        }
+        let name = s.trim().to_ascii_lowercase();
+        Self::ALL
+            .into_iter()
+            .find(|d| d.as_str() == name || d.aliases().contains(&name.as_str()))
+            .ok_or_else(|| {
+                format!(
+                    "unknown dataset `{name}` (expected one of: {})",
+                    Self::ALL.map(Self::as_str).join(", ")
+                )
+            })
     }
 }
 
@@ -246,72 +242,6 @@ pub struct CheckpointRecord {
     pub error_msg: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum MetricVerdict {
-    Match,
-    WithinTolerance,
-    HostDependent,
-    HardwareSpecific,
-    Mismatch,
-    Partial,
-}
-
-impl MetricVerdict {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Match => "match",
-            Self::WithinTolerance => "within-tolerance",
-            Self::HostDependent => "host-dependent",
-            Self::HardwareSpecific => "hardware-specific",
-            Self::Mismatch => "mismatch",
-            Self::Partial => "partial",
-        }
-    }
-
-    pub const fn badge(self) -> &'static str {
-        match self {
-            Self::Match => "PASS",
-            Self::WithinTolerance => "PASS (tol)",
-            Self::HostDependent => "INFO (host)",
-            Self::HardwareSpecific => "HW-SPEC",
-            Self::Mismatch => "DIFF",
-            Self::Partial => "PARTIAL",
-        }
-    }
-}
-
-impl FromStr for MetricVerdict {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "match" => Ok(Self::Match),
-            "within-tolerance" => Ok(Self::WithinTolerance),
-            "host-dependent" => Ok(Self::HostDependent),
-            "hardware-specific" => Ok(Self::HardwareSpecific),
-            "mismatch" => Ok(Self::Mismatch),
-            "partial" => Ok(Self::Partial),
-            other => Err(format!("unknown verdict `{other}`")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MetricComparison {
-    pub dataset: DatasetId,
-    pub mode: RunMode,
-    pub metric_name: String,
-    pub scope: String,
-    pub reproduced: Option<f64>,
-    pub reference: Option<f64>,
-    pub unit: String,
-    pub delta: Option<f64>,
-    pub verdict: MetricVerdict,
-    pub explanation: String,
-    pub is_partial: bool,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlotArtifact {
     pub dataset: DatasetId,
@@ -364,6 +294,34 @@ impl EnvInfo {
 
     pub fn tool_path(&self, name: &str) -> Option<&PathBuf> {
         self.find_tool(name).and_then(|t| t.path.as_ref())
+    }
+
+    /// A 16-core x86-64 machine without a license, tools or counters.
+    #[cfg(test)]
+    pub fn for_tests() -> Self {
+        Self {
+            hostname: "test-host".to_string(),
+            arch: "x86_64".to_string(),
+            os_name: "Linux".to_string(),
+            cpu_model: "Test CPU".to_string(),
+            physical_cores: 16,
+            logical_cores: 32,
+            effective_cpu_quota: None,
+            total_ram_mb: 65536,
+            avail_ram_mb: 49152,
+            avail_disk_gb: 120.0,
+            in_container: false,
+            symbolica_licensed: false,
+            has_cortex_x925_pmu: false,
+            pmu_device: None,
+            perf_available: false,
+            term_name: "xterm-256color".to_string(),
+            colorterm: Some("truecolor".to_string()),
+            term_program: None,
+            tools: Vec::new(),
+            repo_root: PathBuf::from("/opt/autolala"),
+            work_dir: PathBuf::from("/opt/autolala/ae-work"),
+        }
     }
 }
 
@@ -532,12 +490,6 @@ pub enum WorkerEvent {
         status: StageStatus,
         elapsed_secs: f64,
     },
-    PartialMetrics {
-        dataset: DatasetId,
-        metrics: Vec<MetricComparison>,
-        partial_curves: Vec<CurveSeries>,
-        summary: String,
-    },
     PlotUpdated {
         dataset: DatasetId,
         artifact: PlotArtifact,
@@ -559,7 +511,6 @@ pub struct DatasetOverview {
     pub dataset: DatasetId,
     pub mode: RunMode,
     pub stages: Vec<StageProgress>,
-    pub metrics: Vec<MetricComparison>,
     pub plots: Vec<PlotArtifact>,
 }
 

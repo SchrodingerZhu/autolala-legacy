@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
@@ -6,14 +6,26 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, RefreshKind, System};
+use anyhow::{Context, Result, bail};
+use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
-use crate::config::validate_and_clamp;
-use crate::types::{EnvInfo, ParallelConfig, ToolStatus};
+use crate::cli::wrap;
+use crate::session::Step;
+use crate::types::{DatasetId, EnvInfo, ParallelConfig, RunMode, ToolStatus};
 
 const DEFAULT_OPT_ROOT: &str = "/opt/autolala";
 const DEFAULT_TMP_WORK_DIR: &str = "/tmp/autolala-ae";
+/// Only the AutoLALA repository contains this file.
 const REPO_ENV_SCRIPT_REL: &str = "new-data/scripts/00-env.sh";
+
+/// Largest set of `parallel-hw` traces that is on disk at one time in a full run.
+const PARALLEL_TRACES_GIB: f64 = 25.0;
+/// All `parallel-hw` traces of a full run, when the settings keep them.
+const ALL_PARALLEL_TRACES_GIB: f64 = 90.0;
+/// The largest `parallel-hw` kernel keeps its complete trace in memory.
+const PARALLEL_TRACE_MEMORY_GIB: f64 = 9.0;
+/// Enough for every other step.
+const MIN_DISK_GIB: f64 = 1.0;
 
 static WRITE_PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -22,10 +34,12 @@ static WRITE_PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Precedence:
 /// 1. Explicit `override_path`
 /// 2. `AUTOLALA_AE_ROOT` environment variable
-/// 3. Current working directory (or an ancestor containing `new-data/scripts/00-env.sh` or `Cargo.toml`)
-/// 4. `current_exe()` ancestors (same markers)
-/// 5. `/opt/autolala` (if it exists as a directory)
-/// 6. Current working directory fallback
+/// 3. Current working directory, or an ancestor that is an AutoLALA repository
+/// 4. The same for the directory of this program
+/// 5. `/opt/autolala`
+/// 6. Current working directory
+///
+/// The result can be a directory without the repository; see [`check_repository`].
 pub fn resolve_repo_root(override_path: Option<PathBuf>) -> PathBuf {
     let env_override = env_path_non_empty("AUTOLALA_AE_ROOT");
     let cwd = env::current_dir().ok();
@@ -64,7 +78,7 @@ fn resolve_repo_root_from(
         return dir;
     }
 
-    if opt_fallback.is_dir() {
+    if is_repository(opt_fallback) {
         return opt_fallback.to_path_buf();
     }
 
@@ -72,33 +86,23 @@ fn resolve_repo_root_from(
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+fn is_repository(dir: &Path) -> bool {
+    dir.join(REPO_ENV_SCRIPT_REL).is_file()
+}
+
 fn find_repo_in_ancestors(start: &Path) -> Option<PathBuf> {
-    // First pass: prefer an ancestor containing the AutoLALA dataset pipeline marker
-    // so running from inside `ae-wizard/` resolves to the workspace root rather than
-    // stopping at `ae-wizard/Cargo.toml`.
-    for ancestor in start.ancestors() {
-        if ancestor.join(REPO_ENV_SCRIPT_REL).is_file() {
-            return Some(ancestor.to_path_buf());
-        }
-    }
+    start.ancestors().find(|dir| is_repository(dir)).map(Path::to_path_buf)
+}
 
-    // Second pass: prefer a Cargo workspace root, otherwise the nearest Cargo.toml.
-    let mut nearest_cargo: Option<PathBuf> = None;
-    for ancestor in start.ancestors() {
-        let cargo_toml = ancestor.join("Cargo.toml");
-        if cargo_toml.is_file() {
-            if fs::read_to_string(&cargo_toml)
-                .is_ok_and(|content| content.contains("[workspace]"))
-            {
-                return Some(ancestor.to_path_buf());
-            }
-            if nearest_cargo.is_none() {
-                nearest_cargo = Some(ancestor.to_path_buf());
-            }
-        }
+/// Fail when `repo_root` does not hold the kernels and scripts that a run reads.
+pub fn check_repository(repo_root: &Path) -> Result<()> {
+    if !is_repository(repo_root) {
+        bail!(
+            "{} is not an AutoLALA repository. Run this command in the repository, or add --repo-root <DIRECTORY>.",
+            repo_root.display()
+        );
     }
-
-    nearest_cargo
+    Ok(())
 }
 
 /// Resolve the writable working directory for checkpoint databases, reproduced
@@ -199,14 +203,49 @@ fn can_write_in_dir(dir: &Path) -> bool {
     false
 }
 
+/// Tell the user when the default work directory is not `ae-work` in the repository.
+pub fn work_dir_note(env: &EnvInfo, override_path: Option<&Path>) -> Option<String> {
+    let default = env.repo_root.join("ae-work");
+    let selected = override_path.is_some() || env_path_non_empty("AUTOLALA_AE_WORK_DIR").is_some();
+    if selected || !is_repository(&env.repo_root) || env.work_dir == default {
+        return None;
+    }
+    Some(format!(
+        "{} is not writable. The results go to {} instead. Use --work-dir to select another directory.",
+        default.display(),
+        env.work_dir.display()
+    ))
+}
+
+/// Fail when the work directory cannot hold the results.
+pub fn check_work_dir(env: &EnvInfo) -> Result<()> {
+    if is_path_writable_or_creatable(&env.work_dir) {
+        return Ok(());
+    }
+    let advice = if env.in_container {
+        "Mount a writable directory, for example with -v \"$PWD/ae-work:/work\"."
+    } else {
+        "Change its permissions, or select another directory with --work-dir."
+    };
+    bail!("cannot write to the work directory {}. {advice}", env.work_dir.display())
+}
+
+pub fn prepare_work_dir(env: &EnvInfo) -> Result<()> {
+    check_work_dir(env)?;
+    fs::create_dir_all(&env.work_dir)
+        .with_context(|| format!("cannot create the work directory {}", env.work_dir.display()))
+}
+
 /// Probe hardware, OS, container cgroup quotas, ARM Cortex-X925 PMU support,
 /// terminal environment, and all required AutoLALA / external toolchain binaries.
 pub fn detect_environment(
     repo_root_override: Option<PathBuf>,
     work_dir_override: Option<PathBuf>,
 ) -> EnvInfo {
-    let repo_root = resolve_repo_root(repo_root_override);
-    let work_dir = resolve_work_dir(&repo_root, work_dir_override);
+    // Children run in other directories, and the checkpoints store paths.
+    let absolute = |path: PathBuf| std::path::absolute(&path).unwrap_or(path);
+    let repo_root = absolute(resolve_repo_root(repo_root_override));
+    let work_dir = absolute(resolve_work_dir(&repo_root, work_dir_override));
 
     let sys = System::new_with_specifics(
         RefreshKind::nothing()
@@ -250,7 +289,11 @@ pub fn detect_environment(
         .or_else(detect_cpu_model_from_proc)
         .unwrap_or_else(|| format!("{arch} CPU"));
 
-    let effective_cpu_quota = detect_cgroup_cpu_quota(logical_cores);
+    // Includes the CPU affinity and the CPU quota of a container.
+    let effective_cpu_quota = std::thread::available_parallelism()
+        .ok()
+        .map(usize::from)
+        .filter(|&cpus| cpus < logical_cores);
 
     let (total_ram_bytes, avail_ram_bytes) = detect_memory_bytes(&sys);
     let total_ram_mb = total_ram_bytes / (1024 * 1024);
@@ -259,7 +302,6 @@ pub fn detect_environment(
     let avail_disk_gb = detect_available_disk_gb(&work_dir);
 
     let in_container = detect_in_container();
-    let symbolica_licensed = env::var("SYMBOLICA_LICENSE").is_ok_and(|v| !v.trim().is_empty());
 
     let (has_cortex_x925_pmu, pmu_device) = detect_arm_pmu(&arch, lscpu_output.as_deref());
 
@@ -307,7 +349,7 @@ pub fn detect_environment(
         avail_ram_mb,
         avail_disk_gb,
         in_container,
-        symbolica_licensed,
+        symbolica_licensed: false,
         has_cortex_x925_pmu,
         pmu_device,
         perf_available,
@@ -346,44 +388,41 @@ fn detect_os_name() -> String {
 }
 
 fn detect_memory_bytes(sys: &System) -> (u64, u64) {
-    let host_total = sys.total_memory();
-    let host_avail = sys.available_memory();
+    let limits = [sys.cgroup_limits().map(|l| l.total_memory), cgroup_memory_limit()];
+    let limit = limits.into_iter().flatten().filter(|&bytes| bytes > 0).min().unwrap_or(u64::MAX);
+    (sys.total_memory().min(limit), sys.available_memory().min(limit))
+}
 
-    if let Some(limits) = sys.cgroup_limits()
-        && limits.total_memory > 0
-        && limits.total_memory < host_total
-    {
-        let avail = if limits.free_memory > 0 {
-            limits.free_memory.min(host_avail)
-        } else {
-            host_avail.min(limits.total_memory)
-        };
-        return (limits.total_memory, avail);
-    }
+/// The lowest `memory.max` between the cgroup of this process and the root.
+fn cgroup_memory_limit() -> Option<u64> {
+    let root = Path::new("/sys/fs/cgroup");
+    let groups = fs::read_to_string("/proc/self/cgroup").ok()?;
+    let own = groups.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    root.join(own)
+        .ancestors()
+        .take_while(|dir| dir.starts_with(root))
+        .filter_map(|dir| fs::read_to_string(dir.join("memory.max")).ok()?.trim().parse().ok())
+        .min()
+}
 
-    (host_total, host_avail)
+fn existing_ancestor(dir: &Path) -> Option<&Path> {
+    dir.ancestors().find(|p| p.exists())
 }
 
 fn detect_available_disk_gb(work_dir: &Path) -> f64 {
-    let existing = work_dir
-        .ancestors()
-        .find(|p| p.exists())
-        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
-
-    let Some(anchor) = existing else {
-        return 0.0;
-    };
-
-    let disks = Disks::new_with_refreshed_list();
-    let best_match = disks
-        .list()
-        .iter()
-        .filter(|disk| anchor.starts_with(disk.mount_point()))
-        .max_by_key(|disk| disk.mount_point().as_os_str().len());
-
-    best_match
-        .map(|disk| disk.available_space() as f64 / (1024.0 * 1024.0 * 1024.0))
+    existing_ancestor(work_dir)
+        .and_then(|dir| rustix::fs::statvfs(dir).ok())
+        .map(|fs| (fs.f_bavail as f64 * fs.f_frsize as f64) / f64::from(1 << 30))
         .unwrap_or(0.0)
+}
+
+/// Whether the files in `work_dir` use memory instead of a disk.
+fn is_in_memory(work_dir: &Path) -> bool {
+    const TMPFS_MAGIC: rustix::fs::FsWord = 0x0102_1994;
+    const RAMFS_MAGIC: rustix::fs::FsWord = 0x8584_58f6;
+    existing_ancestor(work_dir)
+        .and_then(|dir| rustix::fs::statfs(dir).ok())
+        .is_some_and(|fs| matches!(fs.f_type, TMPFS_MAGIC | RAMFS_MAGIC))
 }
 
 fn detect_in_container() -> bool {
@@ -412,148 +451,6 @@ pub(crate) fn is_container_cgroup(content: &str) -> bool {
         "garden",
     ];
     MARKERS.iter().any(|marker| lower.contains(marker))
-}
-
-/// Parse cgroup v2 `cpu.max` content (`"<quota> <period>"` or `"max <period>"`).
-pub(crate) fn parse_cgroup_v2_cpu_max(content: &str) -> Option<usize> {
-    let mut parts = content.split_whitespace();
-    let quota_str = parts.next()?;
-    let period_str = parts.next()?;
-
-    if quota_str.eq_ignore_ascii_case("max") {
-        return None;
-    }
-
-    let quota: u64 = quota_str.parse().ok()?;
-    let period: u64 = period_str.parse().ok()?;
-    if quota == 0 || period == 0 {
-        return None;
-    }
-
-    usize::try_from((quota / period).max(1)).ok()
-}
-
-/// Parse cgroup v1 `cpu.cfs_quota_us` and `cpu.cfs_period_us` contents.
-pub(crate) fn parse_cgroup_v1_cpu_quota(quota_str: &str, period_str: &str) -> Option<usize> {
-    let quota: i64 = quota_str.trim().parse().ok()?;
-    let period: i64 = period_str.trim().parse().ok()?;
-    if quota <= 0 || period <= 0 {
-        return None;
-    }
-
-    let cpus = ((quota as u64) / (period as u64)).max(1);
-    usize::try_from(cpus).ok()
-}
-
-pub(crate) fn parse_proc_cgroup_v2_path(content: &str) -> Option<String> {
-    for line in content.lines() {
-        if let Some(rest) = line.strip_prefix("0::") {
-            let trimmed = rest.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
-}
-
-pub(crate) fn parse_proc_cgroup_v1_cpu_path(content: &str) -> Option<String> {
-    for line in content.lines() {
-        let mut cols = line.splitn(3, ':');
-        let _id = cols.next()?;
-        let controllers = cols.next()?;
-        let path = cols.next()?.trim();
-        if controllers.split(',').any(|c| c == "cpu") && !path.is_empty() {
-            return Some(path.to_string());
-        }
-    }
-    None
-}
-
-fn detect_cgroup_cpu_quota(logical_cores: usize) -> Option<usize> {
-    let proc_cgroup = fs::read_to_string("/proc/self/cgroup").ok();
-    let mut effective: Option<usize> = None;
-
-    // 1. Cgroup v2: walk from process's own cgroup up to /sys/fs/cgroup.
-    let v2_root = Path::new("/sys/fs/cgroup");
-    if let Some(rel) = proc_cgroup.as_deref().and_then(parse_proc_cgroup_v2_path) {
-        let trimmed = rel.trim_start_matches('/');
-        let mut dir = if trimmed.is_empty() {
-            v2_root.to_path_buf()
-        } else {
-            v2_root.join(trimmed)
-        };
-        loop {
-            if let Ok(content) = fs::read_to_string(dir.join("cpu.max"))
-                && let Some(q) = parse_cgroup_v2_cpu_max(&content)
-            {
-                effective = Some(effective.map_or(q, |cur| cur.min(q)));
-            }
-            if dir == v2_root {
-                break;
-            }
-            match dir.parent() {
-                Some(parent) if parent.starts_with(v2_root) => dir = parent.to_path_buf(),
-                _ => break,
-            }
-        }
-    }
-
-    if let Ok(content) = fs::read_to_string(v2_root.join("cpu.max"))
-        && let Some(q) = parse_cgroup_v2_cpu_max(&content)
-    {
-        effective = Some(effective.map_or(q, |cur| cur.min(q)));
-    }
-
-    if let Some(q) = effective {
-        return Some(q.min(logical_cores.max(1)).max(1));
-    }
-
-    // 2. Cgroup v1 fallback.
-    let v1_rel = proc_cgroup
-        .as_deref()
-        .and_then(parse_proc_cgroup_v1_cpu_path);
-    for base in [
-        Path::new("/sys/fs/cgroup/cpu"),
-        Path::new("/sys/fs/cgroup/cpu,cpuacct"),
-    ] {
-        if !base.is_dir() {
-            continue;
-        }
-        if let Some(rel) = v1_rel.as_deref() {
-            let trimmed = rel.trim_start_matches('/');
-            let mut dir = if trimmed.is_empty() {
-                base.to_path_buf()
-            } else {
-                base.join(trimmed)
-            };
-            loop {
-                if let (Ok(qs), Ok(ps)) = (
-                    fs::read_to_string(dir.join("cpu.cfs_quota_us")),
-                    fs::read_to_string(dir.join("cpu.cfs_period_us")),
-                ) && let Some(q) = parse_cgroup_v1_cpu_quota(&qs, &ps)
-                {
-                    effective = Some(effective.map_or(q, |cur| cur.min(q)));
-                }
-                if dir == base {
-                    break;
-                }
-                match dir.parent() {
-                    Some(parent) if parent.starts_with(base) => dir = parent.to_path_buf(),
-                    _ => break,
-                }
-            }
-        }
-        if let (Ok(qs), Ok(ps)) = (
-            fs::read_to_string(base.join("cpu.cfs_quota_us")),
-            fs::read_to_string(base.join("cpu.cfs_period_us")),
-        ) && let Some(q) = parse_cgroup_v1_cpu_quota(&qs, &ps)
-        {
-            effective = Some(effective.map_or(q, |cur| cur.min(q)));
-        }
-    }
-
-    effective.map(|q| q.min(logical_cores.max(1)).max(1))
 }
 
 /// Extract unique `Model name:` entries from `lscpu` output (handles big.LITTLE
@@ -727,7 +624,7 @@ fn detect_arm_pmu(arch: &str, lscpu_output: Option<&str>) -> (bool, Option<Strin
     }
     pmu_candidates.sort();
 
-    // On heterogeneous ARM systems like NVIDIA GB10 (`spark`), match the PMU
+    // On heterogeneous ARM systems like NVIDIA GB10, match the PMU
     // whose sysfs `cpus` list maps to the Cortex-X925 cores (e.g. `armv8_pmuv3_1`
     // owns CPUs 5-9,15-19 while `armv8_pmuv3_0` owns the Cortex-A725 cluster).
     let matched_x925_pmu = if is_x925 && !x925_cpus.is_empty() {
@@ -760,9 +657,10 @@ fn detect_arm_pmu(arch: &str, lscpu_output: Option<&str>) -> (bool, Option<Strin
     (has_cortex_x925_pmu, pmu_device)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum VersionProbe {
-    WorkspaceBinary,
+    /// A program of this repository. It has no version of its own.
+    Artifact,
     Dinero,
     Flag(&'static str),
     PythonStack,
@@ -770,91 +668,188 @@ enum VersionProbe {
 
 struct ToolSpec {
     name: &'static str,
+    /// What a run uses the tool for.
+    purpose: &'static str,
+    /// Variable that selects another program. `cachegrind-runner` always takes `valgrind` and
+    /// `clang++` from `PATH`, so they have none.
     env_var: Option<&'static str>,
     probe: VersionProbe,
-    check_dinero_nix_result: bool,
-    check_linux_tools_perf: bool,
 }
 
 const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "analyzer",
+        purpose: "derives the miss-ratio curves",
         env_var: Some("ANALYZER"),
-        probe: VersionProbe::WorkspaceBinary,
-        check_dinero_nix_result: false,
-        check_linux_tools_perf: false,
+        probe: VersionProbe::Artifact,
     },
     ToolSpec {
         name: "cachegrind-runner",
+        purpose: "builds and simulates the kernels",
         env_var: Some("RUNNER"),
-        probe: VersionProbe::WorkspaceBinary,
-        check_dinero_nix_result: false,
-        check_linux_tools_perf: false,
+        probe: VersionProbe::Artifact,
     },
     ToolSpec {
         name: "assoc-conv",
+        purpose: "computes the set-associative curves",
         env_var: Some("ASSOC_CONV"),
-        probe: VersionProbe::WorkspaceBinary,
-        check_dinero_nix_result: false,
-        check_linux_tools_perf: false,
+        probe: VersionProbe::Artifact,
     },
     ToolSpec {
         name: "mrc",
+        purpose: "evaluates a curve at a cache size",
         env_var: Some("MRC"),
-        probe: VersionProbe::WorkspaceBinary,
-        check_dinero_nix_result: false,
-        check_linux_tools_perf: false,
-    },
-    ToolSpec {
-        name: "psample",
-        env_var: Some("PSAMPLE"),
-        probe: VersionProbe::WorkspaceBinary,
-        check_dinero_nix_result: false,
-        check_linux_tools_perf: false,
+        probe: VersionProbe::Artifact,
     },
     ToolSpec {
         name: "psample-replay",
+        purpose: "replays the traces of the threads",
         env_var: Some("REPLAY"),
-        probe: VersionProbe::WorkspaceBinary,
-        check_dinero_nix_result: false,
-        check_linux_tools_perf: false,
+        probe: VersionProbe::Artifact,
     },
     ToolSpec {
         name: "dineroIV",
+        purpose: "simulates the caches a second time",
         env_var: Some("DINERO"),
         probe: VersionProbe::Dinero,
-        check_dinero_nix_result: true,
-        check_linux_tools_perf: false,
     },
     ToolSpec {
         name: "valgrind",
-        env_var: Some("VALGRIND"),
+        purpose: "simulates the caches",
+        env_var: None,
         probe: VersionProbe::Flag("--version"),
-        check_dinero_nix_result: false,
-        check_linux_tools_perf: false,
     },
     ToolSpec {
         name: "clang++",
-        env_var: Some("CLANGXX"),
+        purpose: "compiles the kernels",
+        env_var: None,
         probe: VersionProbe::Flag("--version"),
-        check_dinero_nix_result: false,
-        check_linux_tools_perf: false,
     },
     ToolSpec {
         name: "python3",
+        purpose: "draws the figures",
         env_var: Some("PYTHON3"),
         probe: VersionProbe::PythonStack,
-        check_dinero_nix_result: false,
-        check_linux_tools_perf: false,
     },
     ToolSpec {
         name: "perf",
+        purpose: "reads the hardware counters",
         env_var: Some("PERF"),
         probe: VersionProbe::Flag("--version"),
-        check_dinero_nix_result: false,
-        check_linux_tools_perf: true,
     },
 ];
+
+/// The tools that a run of `dataset` starts. `perf` is not in the list: without it, or without a
+/// Cortex-X925, `hwcounters` uses the measurements of the authors.
+pub const fn required_tools(dataset: DatasetId) -> &'static [&'static str] {
+    match dataset {
+        DatasetId::FaAccuracy => {
+            &["analyzer", "cachegrind-runner", "valgrind", "dineroIV", "clang++", "python3"]
+        }
+        DatasetId::Associativity => &[
+            "analyzer",
+            "assoc-conv",
+            "cachegrind-runner",
+            "valgrind",
+            "dineroIV",
+            "clang++",
+            "python3",
+        ],
+        DatasetId::Cost => {
+            &["analyzer", "mrc", "cachegrind-runner", "valgrind", "dineroIV", "clang++", "python3"]
+        }
+        DatasetId::ParallelHw => {
+            &["analyzer", "cachegrind-runner", "psample-replay", "clang++", "python3"]
+        }
+        DatasetId::HwCounters => {
+            &["analyzer", "cachegrind-runner", "valgrind", "clang++", "python3"]
+        }
+    }
+}
+
+/// Why `tool` cannot be used, or `None` when it can.
+fn tool_problem(tool: &ToolStatus) -> Option<String> {
+    if tool.available {
+        return None;
+    }
+    Some(match (&tool.path, &tool.version) {
+        (Some(path), Some(reason)) => format!("{}: {} {reason}", tool.name, path.display()),
+        _ => format!("{}: not found", tool.name),
+    })
+}
+
+/// The variable that selected the program of `tool`.
+fn tool_variable(tool: &ToolStatus) -> Option<&'static str> {
+    tool.path.as_ref()?;
+    let variable = TOOL_SPECS.iter().find(|spec| spec.name == tool.name)?.env_var?;
+    env_string_non_empty(variable).map(|_| variable)
+}
+
+/// One line for each tool that prevents a run of `datasets`.
+fn tool_problems(env: &EnvInfo, datasets: &[DatasetId]) -> Vec<String> {
+    env.tools
+        .iter()
+        .filter_map(|tool| {
+            let problem = tool_problem(tool)?;
+            let needed_by: Vec<&str> = datasets
+                .iter()
+                .filter(|d| required_tools(**d).contains(&tool.name.as_str()))
+                .map(|d| d.as_str())
+                .collect();
+            match (tool_variable(tool), needed_by.as_slice()) {
+                (Some(variable), _) => {
+                    Some(format!("{problem}. Correct or delete the variable {variable}."))
+                }
+                (None, []) => None,
+                (None, names) => Some(format!("{problem}. Needed by {}.", names.join(", "))),
+            }
+        })
+        .collect()
+}
+
+/// Fail with a list of all tools that prevent a run of `datasets`.
+pub fn check_tools(env: &EnvInfo, datasets: &[DatasetId]) -> Result<()> {
+    let problems = tool_problems(env, datasets);
+    if !problems.is_empty() {
+        bail!("some necessary tools cannot be used.\n  {}\n{TOOLS_ADVICE}", problems.join("\n  "));
+    }
+    Ok(())
+}
+
+const TOOLS_ADVICE: &str =
+    "`nix run .#autolala-ae` and the container supply all tools. `autolala-ae env` shows the details.";
+
+/// Conditions of this machine that can make some of `steps` fail.
+pub fn run_warnings(env: &EnvInfo, cfg: &ParallelConfig, steps: &[Step]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let large_traces = steps.contains(&Step { mode: RunMode::Full, dataset: DatasetId::ParallelHw });
+    let need = match (large_traces, cfg.keep_large_traces) {
+        (true, true) => ALL_PARALLEL_TRACES_GIB,
+        (true, false) => PARALLEL_TRACES_GIB,
+        (false, _) => MIN_DISK_GIB,
+    };
+    if env.avail_disk_gb < need {
+        let what = if large_traces { "parallel-hw (full)" } else { "This run" };
+        warnings.push(format!(
+            "{what} needs about {need:.0} GiB of free disk space, and {} has {:.1} GiB. Free some space, or select another directory with --work-dir.",
+            env.work_dir.display(),
+            env.avail_disk_gb
+        ));
+    }
+    if is_in_memory(&env.work_dir) {
+        warnings.push(format!(
+            "{} is in memory (tmpfs). Its files use RAM, and a restart of the machine deletes them. Select a directory on a disk with --work-dir.",
+            env.work_dir.display()
+        ));
+    }
+    let memory = env.avail_ram_mb as f64 / 1024.0;
+    if large_traces && memory < PARALLEL_TRACE_MEMORY_GIB {
+        warnings.push(format!(
+            "parallel-hw (full) needs about {PARALLEL_TRACE_MEMORY_GIB:.0} GiB of free memory, and this machine has {memory:.1} GiB. Its largest kernels can fail."
+        ));
+    }
+    warnings
+}
 
 fn detect_all_tools(repo_root: &Path) -> Vec<ToolStatus> {
     let exe_dir = env::current_exe()
@@ -874,40 +869,50 @@ fn detect_tool(
     exe_dir: Option<&Path>,
     path_env: Option<&std::ffi::OsStr>,
 ) -> ToolStatus {
-    let path = locate_tool(spec, repo_root, exe_dir, path_env);
-    let Some(found_path) = path else {
-        return ToolStatus {
-            name: spec.name.to_string(),
-            path: None,
-            version: None,
-            available: false,
+    let status = |path: Option<PathBuf>, version: Option<String>, available: bool| ToolStatus {
+        name: spec.name.to_string(),
+        path,
+        version,
+        available,
+    };
+
+    let selected = spec.env_var.and_then(|var| Some((var, env_string_non_empty(var)?)));
+    let path = if let Some((var, value)) = selected {
+        let found = if value.contains('/') {
+            std::path::absolute(&value).ok().filter(|p| is_executable_file(p))
+        } else {
+            find_on_path(&value, path_env)
         };
+        if found.is_none() {
+            let reason = format!("(from the variable {var}) is not a program");
+            return status(Some(value.into()), Some(reason), false);
+        }
+        found
+    } else {
+        locate_tool(spec, repo_root, exe_dir, path_env)
+    };
+    let Some(path) = path else {
+        return status(None, None, false);
     };
 
     let version = match spec.probe {
-        VersionProbe::WorkspaceBinary => {
-            if found_path.starts_with(repo_root) {
-                Some("workspace binary".to_string())
-            } else {
-                Some("installed".to_string())
-            }
+        VersionProbe::Artifact => return status(Some(path), None, true),
+        VersionProbe::Dinero => {
+            probe_tool_version(&path, "-copyright").map(|_| "Dinero IV".to_string())
         }
-        VersionProbe::Dinero => probe_tool_version(&found_path, "-copyright").map(|line| {
-            if line.starts_with("Dinero IV") {
-                "Dinero IV".to_string()
-            } else {
-                line
+        VersionProbe::Flag(flag) => probe_tool_version(&path, flag),
+        VersionProbe::PythonStack => match probe_python_packages(&path) {
+            Some(missing) if !missing.is_empty() => {
+                let reason = format!("does not have the packages {missing}");
+                return status(Some(path), Some(reason), false);
             }
-        }),
-        VersionProbe::Flag(flag) => probe_tool_version(&found_path, flag),
-        VersionProbe::PythonStack => probe_python_stack(&found_path),
+            Some(_) => probe_tool_version(&path, "--version"),
+            None => None,
+        },
     };
-
-    ToolStatus {
-        name: spec.name.to_string(),
-        path: Some(found_path),
-        version,
-        available: true,
+    match version {
+        Some(version) => status(Some(path), Some(version), true),
+        None => status(Some(path), Some("does not start".to_string()), false),
     }
 }
 
@@ -917,54 +922,21 @@ fn locate_tool(
     exe_dir: Option<&Path>,
     path_env: Option<&std::ffi::OsStr>,
 ) -> Option<PathBuf> {
-    // 1. Explicit environment variable override (ANALYZER, RUNNER, DINERO, etc.).
-    if let Some(var_name) = spec.env_var
-        && let Some(raw_val) = env_string_non_empty(var_name)
-    {
-        let candidate = PathBuf::from(&raw_val);
-        if raw_val.contains('/') || raw_val.contains(std::path::MAIN_SEPARATOR) {
-            if is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        } else if let Some(found) = find_on_path(&raw_val, path_env) {
-            return Some(found);
-        }
+    let in_dir = |dir: PathBuf| Some(dir.join(spec.name)).filter(|p| is_executable_file(p));
+    if spec.env_var.is_none() {
+        return find_on_path(spec.name, path_env);
     }
-
-    // 2. Repo release build (`<repo_root>/target/release/<bin>`).
-    let release_candidate = repo_root.join("target").join("release").join(spec.name);
-    if is_executable_file(&release_candidate) {
-        return Some(release_candidate);
-    }
-
-    // 3. Sibling directory of `current_exe()`.
-    if let Some(dir) = exe_dir {
-        let sibling = dir.join(spec.name);
-        if is_executable_file(&sibling) {
-            return Some(sibling);
-        }
-    }
-
-    // 4. Standard `PATH` search.
-    if let Some(found) = find_on_path(spec.name, path_env) {
-        return Some(found);
-    }
-
-    // 5. Special tool-specific locations grounded in the repo scripts.
-    if spec.check_dinero_nix_result {
-        let nix_result = repo_root.join("result").join("bin").join("dineroIV");
-        if is_executable_file(&nix_result) {
-            return Some(nix_result);
-        }
-    }
-
-    if spec.check_linux_tools_perf
-        && let Some(perf_path) = find_linux_tools_perf()
-    {
-        return Some(perf_path);
-    }
-
-    None
+    // An installed wizard must not pick up older binaries that a previous `cargo build` left in
+    // the repository, so its own directory comes first.
+    exe_dir
+        .and_then(|dir| in_dir(dir.to_path_buf()))
+        .or_else(|| in_dir(repo_root.join("target/release")))
+        .or_else(|| find_on_path(spec.name, path_env))
+        .or_else(|| match spec.name {
+            "dineroIV" => in_dir(repo_root.join("result/bin")),
+            "perf" => find_linux_tools_perf(),
+            _ => None,
+        })
 }
 
 fn find_on_path(binary_name: &str, path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
@@ -1057,34 +1029,20 @@ fn probe_tool_version(path: &Path, flag: &str) -> Option<String> {
     Some(first_line.to_string())
 }
 
-fn probe_python_stack(path: &Path) -> Option<String> {
-    const CHECK_SCRIPT: &str = r#"import importlib.util, sys
-pkgs = ("matplotlib", "numpy", "pandas", "scipy", "jinja2")
-missing = [p for p in pkgs if importlib.util.find_spec(p) is None]
-ver = f"Python {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-if not missing:
-    print(f"{ver} (plotting stack ok)")
-else:
-    print(f"{ver} (missing: {', '.join(missing)})")
+/// The Python packages that the figures need and that `path` cannot find. `None` when `path` does
+/// not start.
+fn probe_python_packages(path: &Path) -> Option<String> {
+    const CHECK_SCRIPT: &str = r#"import importlib.util
+packages = ("matplotlib", "numpy", "pandas", "scipy", "jinja2")
+print(", ".join(p for p in packages if importlib.util.find_spec(p) is None))
 "#;
-
     let output = Command::new(path)
         .args(["-c", CHECK_SCRIPT])
         .stdin(Stdio::null())
         .output()
-        .ok()?;
-    if output.status.success() {
-        let line = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .map(str::to_string);
-        if line.is_some() {
-            return line;
-        }
-    }
-
-    probe_tool_version(path, "--version")
+        .ok()
+        .filter(|output| output.status.success())?;
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 fn env_path_non_empty(key: &str) -> Option<PathBuf> {
@@ -1100,149 +1058,156 @@ fn env_string_non_empty(key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Format a clean, human-readable summary of the detected environment and active
-/// parallelism configuration for the CLI `env` subcommand and TUI panels.
+fn section(out: &mut String, title: &str, rows: &[(&str, String)]) {
+    let _ = writeln!(out, "{title}");
+    for (name, value) in rows {
+        let _ = writeln!(out, "{}", wrap(value, &format!("  {name:<19}"), &" ".repeat(21)));
+    }
+    out.push('\n');
+}
+
+/// The machine, the settings, and for each dataset whether it can run here.
 pub fn format_env_report(env: &EnvInfo, cfg: &ParallelConfig) -> String {
-    let mut out = String::with_capacity(1536);
-
-    let _ = writeln!(out, "AutoLALA AE Environment Summary");
-    let _ = writeln!(out, "===============================");
-
-    let container_tag = if env.in_container {
-        "container"
-    } else {
-        "native"
-    };
-    let _ = writeln!(
-        out,
-        "Host            : {} ({}, {}, {})",
-        env.hostname, env.os_name, env.arch, container_tag
+    let mut out = String::new();
+    let quota = env.effective_cpu_quota.map_or(String::new(), |cpus| {
+        format!("; this process can use {cpus}")
+    });
+    section(
+        &mut out,
+        "Machine",
+        &[
+            ("Processor", env.cpu_model.clone()),
+            (
+                "Cores",
+                format!("{} ({} hardware threads{quota})", env.physical_cores, env.logical_cores),
+            ),
+            (
+                "Memory",
+                format!(
+                    "{:.1} GiB, {:.1} GiB free",
+                    env.total_ram_mb as f64 / 1024.0,
+                    env.avail_ram_mb as f64 / 1024.0
+                ),
+            ),
+            (
+                "System",
+                format!(
+                    "{} {}{}",
+                    env.os_name,
+                    env.arch,
+                    if env.in_container { ", in a container" } else { "" }
+                ),
+            ),
+            ("Hardware counters", counters_text(env)),
+        ],
     );
-    let _ = writeln!(out, "CPU             : {}", env.cpu_model);
-
-    match env.effective_cpu_quota {
-        Some(quota) => {
-            let _ = writeln!(
-                out,
-                "Cores           : {} physical / {} logical (cgroup quota: {} CPU)",
-                env.physical_cores, env.logical_cores, quota
-            );
-        }
-        None => {
-            let _ = writeln!(
-                out,
-                "Cores           : {} physical / {} logical",
-                env.physical_cores, env.logical_cores
-            );
-        }
-    }
-
-    let total_gib = env.total_ram_mb as f64 / 1024.0;
-    let avail_gib = env.avail_ram_mb as f64 / 1024.0;
-    let _ = writeln!(
-        out,
-        "Memory          : {:.1} GiB total ({:.1} GiB available)",
-        total_gib, avail_gib
+    section(
+        &mut out,
+        "Directories",
+        &[
+            ("Repository", env.repo_root.display().to_string()),
+            (
+                "Results",
+                format!("{} ({:.1} GiB free)", env.work_dir.display(), env.avail_disk_gb),
+            ),
+        ],
     );
-    let _ = writeln!(
-        out,
-        "Disk            : {:.1} GiB available at {}",
-        env.avail_disk_gb,
-        env.work_dir.display()
+    let threads: Vec<String> = cfg.parallel_hw_threads.iter().map(usize::to_string).collect();
+    section(
+        &mut out,
+        "Settings",
+        &[
+            ("Simulations", format!("{} at the same time (--jobs)", cfg.sim_jobs)),
+            ("Derivations", format!("{} at the same time (--analyzer-jobs)", cfg.analyzer_jobs)),
+            ("Symbolica license", license_text(env).to_string()),
+            ("Program threads", format!("{} (parallel-hw)", threads.join(", "))),
+        ],
     );
-    let _ = writeln!(out, "Repo root       : {}", env.repo_root.display());
-    let _ = writeln!(out, "Work dir        : {}", env.work_dir.display());
 
-    let mut term_parts = vec![format!("TERM={}", env.term_name)];
-    if let Some(ref ct) = env.colorterm {
-        term_parts.push(format!("COLORTERM={ct}"));
-    }
-    if let Some(ref tp) = env.term_program {
-        term_parts.push(format!("TERM_PROGRAM={tp}"));
-    }
-    let _ = writeln!(out, "Terminal        : {}", term_parts.join(", "));
-
-    let symbolica_str = if env.symbolica_licensed {
-        "licensed (parallel analyzer enabled)"
-    } else {
-        "unlicensed (analyzer serialized to 1 job; set SYMBOLICA_LICENSE to lift)"
-    };
-    let _ = writeln!(out, "Symbolica       : {symbolica_str}");
-
-    let pmu_str = if env.has_cortex_x925_pmu {
-        let dev = env.pmu_device.as_deref().unwrap_or("armv8_pmuv3");
-        let perf_note = if env.perf_available {
-            "perf available"
-        } else {
-            "perf missing"
-        };
-        format!("detected ({dev}, {perf_note})")
-    } else if let Some(ref dev) = env.pmu_device {
-        format!("not Cortex-X925 (found PMU {dev}; hwcounters will use reference cross-check)")
-    } else {
-        "not present (hwcounters will use reference cross-check)".to_string()
-    };
-    let _ = writeln!(out, "Cortex-X925 PMU : {pmu_str}");
-
-    let _ = writeln!(out);
-    let _ = writeln!(out, "Parallelism & Run Configuration");
-    let _ = writeln!(out, "-------------------------------");
-    let _ = writeln!(out, "Run mode        : {}", cfg.run_mode.label());
-    let _ = writeln!(out, "Sim jobs        : {}", cfg.sim_jobs);
-    let _ = writeln!(out, "Analyzer jobs   : {}", cfg.analyzer_jobs);
-    let _ = writeln!(out, "Rayon threads   : {}", cfg.rayon_threads);
-    let hw_threads: Vec<String> = cfg
-        .parallel_hw_threads
+    let tools: Vec<(&str, String)> = env
+        .tools
         .iter()
-        .map(usize::to_string)
+        .map(|tool| {
+            let purpose = TOOL_SPECS
+                .iter()
+                .find(|spec| spec.name == tool.name)
+                .map_or("", |spec| spec.purpose);
+            let state = match (&tool.path, &tool.version) {
+                (Some(_), Some(version)) if tool.available => format!("ok, {version}"),
+                (Some(_), None) if tool.available => "ok".to_string(),
+                (Some(path), Some(reason)) => format!("NOT USABLE: {} {reason}", path.display()),
+                _ if tool.name == "perf" && !env.has_cortex_x925_pmu => {
+                    "not found, and not needed on this machine".to_string()
+                }
+                _ => "NOT FOUND".to_string(),
+            };
+            (tool.name.as_str(), format!("{state}: {purpose}"))
+        })
         .collect();
-    let _ = writeln!(out, "Parallel HW T   : [{}]", hw_threads.join(", "));
-    let _ = writeln!(
-        out,
-        "Keep traces     : {}",
-        if cfg.keep_large_traces {
-            "yes (retains ~24+ GiB parallel-hw traces)"
+    section(&mut out, "Tools", &tools);
+
+    let _ = writeln!(out, "Directories of the tools");
+    for (dir, names) in tool_directories(env) {
+        let _ = writeln!(out, "  {}\n{}", dir.display(), wrap(&names.join(", "), "    ", "    "));
+    }
+    out.push('\n');
+
+    let datasets = DatasetId::ALL.map(|dataset| {
+        let tools = required_tools(dataset);
+        let missing: Vec<&str> = env
+            .tools
+            .iter()
+            .filter(|t| !t.available && tools.contains(&t.name.as_str()))
+            .map(|t| t.name.as_str())
+            .collect();
+        let state = if !missing.is_empty() {
+            format!("CANNOT RUN without {}.", missing.join(", "))
+        } else if dataset == DatasetId::HwCounters && !uses_counters(env) {
+            "ready, with the authors' hardware measurements.".to_string()
         } else {
-            "no (cleans large traces after replay)"
-        }
-    );
-
-    let mut cfg_check = cfg.clone();
-    let warnings = validate_and_clamp(&mut cfg_check, env);
-    if !warnings.is_empty() {
-        let _ = writeln!(out);
-        let _ = writeln!(out, "Warnings");
-        let _ = writeln!(out, "--------");
-        for w in warnings {
-            let _ = writeln!(out, "  ! {w}");
-        }
-    }
-
-    let _ = writeln!(out);
-    let _ = writeln!(out, "Toolchain");
-    let _ = writeln!(out, "---------");
-    for tool in &env.tools {
-        let badge = if tool.available { "[OK]  " } else { "[MISS]" };
-        match (&tool.path, &tool.version) {
-            (Some(path), Some(ver)) => {
-                let _ = writeln!(
-                    out,
-                    "  {badge} {:<18} {}  ({})",
-                    tool.name,
-                    path.display(),
-                    ver
-                );
-            }
-            (Some(path), None) => {
-                let _ = writeln!(out, "  {badge} {:<18} {}", tool.name, path.display());
-            }
-            (None, _) => {
-                let _ = writeln!(out, "  {badge} {:<18} not found", tool.name);
-            }
-        }
-    }
-
+            "ready.".to_string()
+        };
+        (dataset.as_str(), format!("{state} Needs {}.", tools.join(", ")))
+    });
+    section(&mut out, "Datasets", &datasets);
+    out.truncate(out.trim_end().len());
+    out.push('\n');
     out
+}
+
+fn tool_directories(env: &EnvInfo) -> BTreeMap<&Path, Vec<&str>> {
+    let mut directories: BTreeMap<&Path, Vec<&str>> = BTreeMap::new();
+    for tool in env.tools.iter().filter(|tool| tool.available) {
+        if let Some(dir) = tool.path.as_deref().and_then(Path::parent) {
+            directories.entry(dir).or_default().push(&tool.name);
+        }
+    }
+    directories
+}
+
+fn uses_counters(env: &EnvInfo) -> bool {
+    env.has_cortex_x925_pmu && env.perf_available
+}
+
+fn counters_text(env: &EnvInfo) -> String {
+    let device = env.pmu_device.as_deref().unwrap_or("armv8_pmuv3");
+    if uses_counters(env) {
+        format!("Cortex-X925 ({device}), measured in this run")
+    } else if env.has_cortex_x925_pmu {
+        format!(
+            "Cortex-X925 ({device}), but `perf` is missing or has no permission. Install `perf` and set kernel.perf_event_paranoid to 2 or less to measure them."
+        )
+    } else {
+        "no Cortex-X925. The report uses the measurements of the authors.".to_string()
+    }
+}
+
+const fn license_text(env: &EnvInfo) -> &'static str {
+    if env.symbolica_licensed {
+        "accepted. Derivations can run at the same time."
+    } else {
+        "none. It is optional: a run gives the same results without it."
+    }
 }
 
 #[cfg(test)]
@@ -1253,47 +1218,14 @@ mod tests {
     use crate::config::default_parallel_config;
 
     #[test]
-    fn parses_cgroup_v2_cpu_max_variants() {
-        assert_eq!(parse_cgroup_v2_cpu_max("max 100000\n"), None);
-        assert_eq!(parse_cgroup_v2_cpu_max("200000 100000\n"), Some(2));
-        assert_eq!(parse_cgroup_v2_cpu_max("450000 100000"), Some(4));
-        assert_eq!(parse_cgroup_v2_cpu_max("50000 100000"), Some(1));
-        assert_eq!(parse_cgroup_v2_cpu_max("0 100000"), None);
-        assert_eq!(parse_cgroup_v2_cpu_max("200000 0"), None);
-        assert_eq!(parse_cgroup_v2_cpu_max("invalid"), None);
+    fn container_cgroups_are_recognized() {
+        assert!(is_container_cgroup("0::/system.slice/docker-abc123.scope\n"));
+        assert!(is_container_cgroup("6:cpu,cpuacct:/kubepods/burstable/pod123\n1:name=systemd:/\n"));
+        assert!(!is_container_cgroup("0::/user.slice/user-1000.slice/session-1.scope\n"));
     }
 
     #[test]
-    fn parses_cgroup_v1_cpu_quota_variants() {
-        assert_eq!(parse_cgroup_v1_cpu_quota("-1\n", "100000\n"), None);
-        assert_eq!(parse_cgroup_v1_cpu_quota("400000\n", "100000\n"), Some(4));
-        assert_eq!(parse_cgroup_v1_cpu_quota("50000", "100000"), Some(1));
-        assert_eq!(parse_cgroup_v1_cpu_quota("100000", "0"), None);
-        assert_eq!(parse_cgroup_v1_cpu_quota("bad", "100000"), None);
-    }
-
-    #[test]
-    fn parses_proc_cgroup_paths_and_container_markers() {
-        let v2 = "0::/system.slice/docker-abc123.scope\n";
-        assert_eq!(
-            parse_proc_cgroup_v2_path(v2).as_deref(),
-            Some("/system.slice/docker-abc123.scope")
-        );
-        assert!(is_container_cgroup(v2));
-
-        let v1 = "6:cpu,cpuacct:/kubepods/burstable/pod123\n1:name=systemd:/\n";
-        assert_eq!(
-            parse_proc_cgroup_v1_cpu_path(v1).as_deref(),
-            Some("/kubepods/burstable/pod123")
-        );
-        assert!(is_container_cgroup(v1));
-
-        let host = "0::/user.slice/user-1000.slice/session-1.scope\n";
-        assert!(!is_container_cgroup(host));
-    }
-
-    #[test]
-    fn parses_spark_gb10_x925_cpuinfo_and_cpulist() {
+    fn parses_gb10_x925_cpuinfo_and_cpulist() {
         // Real structure observed on NVIDIA DGX Spark (GB10):
         // CPUs 0-4,10-14 are Cortex-A725 (0xd87); CPUs 5-9,15-19 are Cortex-X925 (0xd85).
         let sample = "\
@@ -1398,30 +1330,51 @@ Model name:          Cortex-A725
     }
 
     #[test]
-    fn detect_environment_smoke_test_and_report_formatting() {
-        let Ok(tmp) = tempdir() else {
-            panic!("failed to create tempdir");
-        };
-        let env = detect_environment(None, Some(tmp.path().to_path_buf()));
-        assert!(!env.hostname.is_empty());
-        assert!(!env.arch.is_empty());
-        assert!(!env.os_name.is_empty());
-        assert!(!env.cpu_model.is_empty());
-        assert!(env.logical_cores >= 1);
-        assert!(env.physical_cores >= 1);
-        assert!(env.total_ram_mb > 0);
-        assert_eq!(env.work_dir, tmp.path());
-        assert_eq!(env.tools.len(), 11);
-        assert!(env.find_tool("analyzer").is_some());
-        assert!(env.find_tool("python3").is_some());
-        assert!(env.find_tool("perf").is_some());
+    fn detect_environment_finds_this_machine() {
+        let tmp = tempdir().unwrap();
+        let env = detect_environment(None, Some(tmp.path().join("new")));
+        assert!(env.logical_cores >= 1 && env.physical_cores >= 1);
+        assert!(env.total_ram_mb > 0 && env.avail_ram_mb <= env.total_ram_mb);
+        assert!(env.avail_disk_gb > 0.0, "the parent directory gives the free space");
+        assert_eq!(env.work_dir, tmp.path().join("new"));
+        assert!(!env.work_dir.exists());
+    }
 
+    fn tool(name: &str, available: bool) -> ToolStatus {
+        ToolStatus { name: name.to_string(), path: None, version: None, available }
+    }
+
+    #[test]
+    fn a_missing_tool_blocks_only_the_datasets_that_need_it() {
+        let mut env = EnvInfo::for_tests();
+        env.tools = TOOL_SPECS.iter().map(|s| tool(s.name, s.name != "mrc" && s.name != "perf")).collect();
+        assert!(check_tools(&env, &[DatasetId::FaAccuracy, DatasetId::HwCounters]).is_ok());
+        let error = check_tools(&env, &DatasetId::ALL).unwrap_err().to_string();
+        assert!(error.contains("mrc: not found. Needed by cost."), "{error}");
+        assert!(!error.contains("perf"));
+
+        let report = format_env_report(&env, &default_parallel_config(&env));
+        assert!(report.contains("CANNOT RUN without mrc."));
+        assert!(report.lines().all(|line| line.len() <= 80), "{report}");
+    }
+
+    #[test]
+    fn every_required_tool_is_detected() {
+        for tool in DatasetId::ALL.into_iter().flat_map(required_tools) {
+            assert!(TOOL_SPECS.iter().any(|spec| spec.name == *tool), "{tool}");
+        }
+    }
+
+    #[test]
+    fn a_full_parallel_run_needs_a_large_disk() {
+        let mut env = EnvInfo::for_tests();
+        env.avail_disk_gb = 10.0;
         let cfg = default_parallel_config(&env);
-        let report = format_env_report(&env, &cfg);
-        assert!(report.contains("AutoLALA AE Environment Summary"));
-        assert!(report.contains("Parallelism & Run Configuration"));
-        assert!(report.contains("Toolchain"));
-        assert!(report.contains("analyzer"));
-        assert!(report.contains("python3"));
+        let step = |mode| Step { mode, dataset: DatasetId::ParallelHw };
+        let disk_warning = |mode| {
+            run_warnings(&env, &cfg, &[step(mode)]).iter().any(|w| w.contains("free disk space"))
+        };
+        assert!(!disk_warning(RunMode::Quick));
+        assert!(disk_warning(RunMode::Full));
     }
 }

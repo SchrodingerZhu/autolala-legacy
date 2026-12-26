@@ -1,7 +1,7 @@
 //! Miss ratio and miss count at one cache size.
 //!
 //! Plain mode reads a report that already carries a miss-ratio curve (the
-//! analyzer's `--json` output or `assoc-conv`'s) and interpolates it. With
+//! analyzer's `--json` output or `assoc-conv`'s) and evaluates it. With
 //! `--symbol` it instead instantiates the report's symbolic distribution at
 //! the given parameter values -- the derivation is done once, symbolically;
 //! every (input size, cache size) query is this command.
@@ -14,7 +14,6 @@ use std::path::PathBuf;
 use anyhow::{Context as _, Result};
 use palc::Parser;
 use serde::Deserialize;
-use splines::Key;
 
 #[derive(Debug, Clone, Deserialize)]
 struct JsonInput {
@@ -54,17 +53,13 @@ struct Option {
     assoc: usize,
 }
 
-/// Miss count at `target` blocks, by Catmull-Rom interpolation of the curve's
-/// turning points, as the plain mode has always done.
-fn interpolate(turning_points: &[f64], miss_ratio: &[f64], total: f64, target: f64) -> f64 {
-    let sequence = turning_points
-        .iter()
-        .zip(miss_ratio.iter())
-        .map(|(k, v)| Key::new(*k, *v * total, splines::Interpolation::CatmullRom))
-        .collect::<Vec<_>>();
-    splines::Spline::from_vec(sequence)
-        .clamped_sample(target)
-        .unwrap_or(f64::NAN)
+/// Miss ratio at `target` blocks. The curve is a step function: the value holds from one turning
+/// point to the next, and a cache smaller than the first one misses every access.
+fn miss_ratio_at(turning_points: &[f64], miss_ratio: &[f64], target: f64) -> f64 {
+    match turning_points.partition_point(|point| *point <= target) {
+        0 => 1.0,
+        n => miss_ratio[n - 1],
+    }
 }
 
 fn main() -> Result<()> {
@@ -77,7 +72,7 @@ fn main() -> Result<()> {
         .to_string();
     let target = (option.cache_size / option.block_size) as f64;
 
-    let (sample, total) = if option.symbol.is_empty() {
+    let (ratio, total) = if option.symbol.is_empty() {
         let json_input: JsonInput =
             simd_json::from_reader(std::fs::File::open(&option.input)?)
                 .context("failed to parse JSON input")?;
@@ -87,7 +82,7 @@ fn main() -> Result<()> {
             .parse()
             .context("invalid total count")?;
         let curve = json_input.miss_ratio_curve;
-        (interpolate(&curve.turning_points, &curve.miss_ratio, total, target), total)
+        (miss_ratio_at(&curve.turning_points, &curve.miss_ratio, target), total)
     } else {
         let mut values = HashMap::new();
         for binding in &option.symbol {
@@ -105,17 +100,13 @@ fn main() -> Result<()> {
             instantiated.histogram_seconds,
             instantiated.curve_seconds
         );
-        let curve = instantiated.curve;
-        (
-            interpolate(curve.turning_points(), curve.miss_ratio(), instantiated.total, target),
-            instantiated.total,
-        )
+        (instantiated.curve.miss_ratio_at(target), instantiated.total)
     };
     println!(
         "{program_name},{},{},{},{}",
-        sample.round(),
+        (ratio * total).round(),
         total.round(),
-        sample / total,
+        ratio,
         option.cache_size,
     );
     Ok(())

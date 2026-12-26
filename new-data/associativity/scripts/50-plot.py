@@ -22,7 +22,8 @@ ASSOCS = [2, 4, 8, 12, 16]
 COLORS = {2: "#2a78d6", 4: "#eb6834", 8: "#1baf7a", 12: "#eda100", 16: "#e87ba4"}
 SHORT = {"tensor_regression_network_pattern": "tensor regression\nnetwork", "tucker_decomposition_pattern": "tucker\ndecomposition",
          "tensor_network_2x3_pattern": "tensor network\n2\u00d73", "bilinear_transformation_pattern": "bilinear\ntransformation",
-         "weighted_model_counting_pattern": "weighted model\ncounting", "maxcut_quantum_circuit_pattern": "maxcut quantum\ncircuit"}
+         "weighted_model_counting_pattern": "weighted model\ncounting", "maxcut_quantum_circuit_pattern": "maxcut quantum\ncircuit",
+         "mahalanobis_distance_pattern": "mahalanobis\ndistance", "vector_outer_product": "vector outer\nproduct"}
 plt.rcParams.update({"font.size": 7, "axes.titlesize": 7.5, "legend.fontsize": 6.5, "xtick.labelsize": 6.5,
                      "ytick.labelsize": 6.5, "axes.linewidth": 0.5, "grid.color": "#e6e6e2",
                      "grid.linewidth": 0.45, "pdf.fonttype": 42, "savefig.dpi": 220})
@@ -60,7 +61,8 @@ def error_figure(points):
                        and int(r["sets"]) == s and r.get("error_pp")]
                 if sub:
                     xs.append(a * 64 * s); ys.append(statistics.fmean(sub))
-            ax.plot(xs, ys, marker="o", ms=2.6, lw=1.2, color=COLORS[a], label=f"{a}-way")
+            if xs:
+                ax.plot(xs, ys, marker="o", ms=2.6, lw=1.2, color=COLORS[a], label=f"{a}-way")
         ax.set_xscale("log", base=2)
         ticks = [128, 1 << 10, 8 << 10, 64 << 10, 512 << 10]
         ax.set_xticks(ticks); ax.set_xticklabels([human(t) for t in ticks])
@@ -79,12 +81,14 @@ def mrc_figure(points, assoc=12, picks=(("polybench", "gemm"), ("polybench", "sy
                                         ("polybench", "trmm"), ("einsum", "tensor_regression_network_pattern"),
                                         ("einsum", "tucker_decomposition_pattern"), ("polybench", "mvt"),
                                         ("polybench", "syr2k"))):
-    fig, axes = plt.subplots(1, len(picks), figsize=(7.0, 1.55), sharey=True)
+    kernels = list(dict.fromkeys((r["suite"], r["kernel"]) for r in points if int(r["assoc"]) == assoc))
+    if not set(picks) <= set(kernels):  # a data set with fewer kernels
+        picks = kernels[:len(picks)]
+    fig, axes = plt.subplots(1, len(picks), figsize=(max(3.4, 0.875 * len(picks)), 1.55), sharey=True, squeeze=False)
+    axes = axes[0]
     for ax, (suite, kernel) in zip(axes, picks):
         sub = sorted((r for r in points if r["suite"] == suite and r["kernel"] == kernel and int(r["assoc"]) == assoc),
                      key=lambda r: int(r["sets"]))
-        if not sub:
-            ax.axis("off"); continue
         xs = [int(r["cache_bytes"]) for r in sub]
         pred = [100 * float(r["predicted"]) for r in sub]
         fa = [100 * float(r["fa_predicted"]) for r in sub]
@@ -107,7 +111,7 @@ def mrc_figure(points, assoc=12, picks=(("polybench", "gemm"), ("polybench", "sy
     h, l = axes[0].get_legend_handles_labels()
     fig.legend(h, l, loc="lower center", ncol=3, frameon=False, fontsize=6.3, bbox_to_anchor=(0.5, -0.02))
     fig.supxlabel(f"cache capacity ({assoc}-way, 64-byte lines, S = 1 … 512 sets)", y=0.12, fontsize=6.5)
-    fig.subplots_adjust(left=0.05, right=0.995, top=0.97, bottom=0.34, wspace=0.12)
+    fig.subplots_adjust(left=0.35 / fig.get_figwidth(), right=0.995, top=0.97, bottom=0.34, wspace=0.12)
     save(fig, "assoc-mrc")
 
 
@@ -125,7 +129,8 @@ def scatter_figure(points):
         a.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g}"))
     ax.set_xlabel("simulated miss ratio (%), Dinero IV, hashed set mapping")
     ax.set_ylabel("transformed prediction (%)")
-    ax.text(0.03, 0.97, "2/4/8/12/16-way × 1…512 sets", transform=ax.transAxes, ha="left", va="top", fontsize=6.3, color="#3d3d3a")
+    ways = "/".join(str(a) for a in sorted({int(r["assoc"]) for r in points}))
+    ax.text(0.03, 0.97, f"{ways}-way × 1…512 sets", transform=ax.transAxes, ha="left", va="top", fontsize=6.3, color="#3d3d3a")
     despine(ax); ax.grid(True)
     ax.legend(frameon=False, loc="lower right", handletextpad=0.3)
     fig.tight_layout(pad=0.3)

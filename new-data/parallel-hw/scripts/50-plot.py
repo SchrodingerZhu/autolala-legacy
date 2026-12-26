@@ -2,7 +2,7 @@
 """Stage 5: one miss-ratio-curve plot per kernel (thread counts by colour;
 hardware-thread exact LRU curve solid, model prediction dashed), plus a
 compact grid of all kernels for the paper."""
-import json
+import sys
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -23,10 +23,10 @@ def step(tp, mr, x):
 
 
 def load(kernel, threads):
-    mf, hf = model_file(kernel, threads), replay_file(kernel, threads)
-    if not (mf.exists() and hf.exists()):
+    curves = load_curves(kernel, threads)
+    if curves is None:
         return None
-    M, H = json.loads(mf.read_text()), json.loads(hf.read_text())
+    M, H = curves
     cur = H["miss_ratio_curves"]
     sizes = cur["cache_sizes"]
     c = M["miss_ratio_curve"]
@@ -62,6 +62,8 @@ def draw(ax, kernel, title, legend=False):
 
 
 def main():
+    if not any(model_file(k, t).exists() and replay_file(k, t).exists() for k in KERNEL_NAMES for t in THREADS):
+        sys.exit(f"{RAW} has no configuration with a model and a replay")
     FIG.mkdir(parents=True, exist_ok=True)
     for kernel, _, desc in KERNELS:
         fig, ax = plt.subplots(figsize=(3.4, 2.3))
@@ -71,13 +73,18 @@ def main():
         for ext in ("pdf", "png"):
             fig.savefig(FIG / f"parallel-hw-{kernel}.{ext}", dpi=160)
         plt.close(fig)
-    # grid: 3 x 2, single-column width, legend in two rows below the panels
-    fig, axes = plt.subplots(3, 2, figsize=(3.4, 4.6), sharey=True)
+    # grid with two columns, single-column width, legend in two rows below the panels
+    rows = (len(KERNELS) + 1) // 2
+    top, bottom, panel = 0.161, 0.713, 1.242  # inches
+    height = top + bottom + rows * panel
+    fig, axes = plt.subplots(rows, 2, figsize=(3.4, height), sharey=True, squeeze=False)
+    for ax in axes.flat[len(KERNELS):]:
+        ax.set_visible(False)
     for ax, (kernel, _, desc) in zip(axes.flat, KERNELS):
         draw(ax, kernel, kernel.replace("_", " "))
         ax.tick_params(labelsize=6.5)
         ax.set_title(kernel.replace("_", " "), loc="left", fontweight="bold", fontsize=7.5, pad=2)
-    for ax in axes[2]:
+    for ax in axes[-1]:
         ax.set_xlabel("cache size (KiB)", fontsize=7.5)
     for ax in axes[:, 0]:
         ax.set_ylabel("miss ratio", fontsize=7.5)
@@ -86,7 +93,7 @@ def main():
           plt.Line2D([], [], color="k", lw=1.1, ls="--", label="prediction")]
     fig.legend(handles=h, frameon=False, loc="lower center", ncol=3, fontsize=7,
                columnspacing=1.0, handlelength=1.5, borderaxespad=0.1)
-    fig.subplots_adjust(left=0.155, right=0.985, top=0.965, bottom=0.155, wspace=0.09, hspace=0.52)
+    fig.subplots_adjust(left=0.155, right=0.985, top=1 - top / height, bottom=bottom / height, wspace=0.09, hspace=0.52)
     for ext in ("pdf", "png"):
         fig.savefig(FIG / f"parallel-hw-mrc.{ext}", dpi=160)
     print(f"wrote {FIG}/parallel-hw-*.pdf")

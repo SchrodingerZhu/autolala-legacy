@@ -2,7 +2,7 @@
 """Prediction cost: time to evaluate a derived model at one cache size.
 
 For every kernel of the accuracy suite, `mrc -i <prediction.json> -c 32768
--b 64` is run REPEATS times; the process wall time (JSON load + spline
+-b 64` is run REPEATS times; the process wall time (JSON load and
 evaluation) is recorded. Output: results/prediction-time.csv with the median,
 min and the number of turning points (the JSON size that dominates the load).
 """

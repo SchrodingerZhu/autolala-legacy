@@ -7,6 +7,8 @@ figures/polybench-heatmap.{pdf,png}  simulated/predicted miss ratio per size, ti
 figures/einsum-heatmap.{pdf,png}     the same for the Einsum kernels (appendix)
 figures/error-cdf.{pdf,png}       CDF of the pointwise error per suite
 
+A data set with fewer kernels gives the same figures with fewer panels and columns.
+
 Colors: a fixed categorical assignment (model / Cachegrind / Dinero), validated
 for CVD separation; the heatmap uses one sequential hue.
 """
@@ -101,13 +103,15 @@ def step_model(points, xmin, xmax):
     return [xmin] + xs + [xmax], [pts[0][1] if not xs else ys[0]] + ys + [cur]
 
 
-def mrc_grid(data, items, ncols, out, width=7.0, panel_h=0.95):
+def mrc_grid(data, items, out, panel_h=0.95):
     """Task-manager style small multiples: shared 0-100% axis, light fill
     under the predicted curve, simulated points on top, ticks only on the
     outer panels, panel title inside. `items` are (suite, kernel) pairs."""
     xmin, xmax = 64, 4 << 20
+    ncols = min(8, len(items))
     nrows = -(-len(items) // ncols)
-    fig, axes = plt.subplots(nrows, ncols, figsize=(width, panel_h * nrows + 0.55), squeeze=False,
+    width, height = max(3.4, 0.875 * ncols), panel_h * nrows + 0.55
+    fig, axes = plt.subplots(nrows, ncols, figsize=(width, height), squeeze=False,
                              sharex=True, sharey=True, subplot_kw={"xscale": "log"})
     for ax in axes.flat:
         ax.set_xscale("log", base=2)
@@ -149,11 +153,11 @@ def mrc_grid(data, items, ncols, out, width=7.0, panel_h=0.95):
     ]
     fig.legend(handles=handles, loc="lower center", ncol=3, frameon=False, fontsize=6.5,
                handlelength=1.8, columnspacing=1.6, bbox_to_anchor=(0.5, 0.0))
-    fig.supxlabel("cache size (fully associative LRU, 64-byte lines)", y=0.085, fontsize=6.5, color="#3d3d3a")
-    fig.supylabel("miss ratio", x=0.006, fontsize=6.5, color="#3d3d3a")
+    fig.supxlabel("cache size (fully associative LRU, 64-byte lines)", y=0.20825 / height, fontsize=6.5, color="#3d3d3a")
+    fig.supylabel("miss ratio", x=0.042 / width, fontsize=6.5, color="#3d3d3a")
     # Fixed margins: tight_layout would shrink the axes to make room for the
     # in-panel titles, which are meant to sit inside the plot area.
-    fig.subplots_adjust(left=0.055, right=0.995, top=0.985, bottom=0.2 if nrows == 2 else 0.14,
+    fig.subplots_adjust(left=0.385 / width, right=0.995, top=0.985, bottom=0.49 / height,
                         wspace=0.1, hspace=0.18)
     for ext in ("pdf", "png"):
         fig.savefig(FIG / f"{out}.{ext}", bbox_inches="tight")
@@ -171,7 +175,7 @@ def model_at(model_points, size):
     return pr
 
 
-def grouped_heatmap(data, suite, kernels, sizes, out, width):
+def grouped_heatmap(data, suite, kernels, sizes, out):
     """The paper's layout, transposed: kernels as columns; per cache size a
     simulated and a predicted row, both tinted by |predicted - simulated|;
     then the means over all simulated sizes. Height grows only with the
@@ -196,8 +200,8 @@ def grouped_heatmap(data, suite, kernels, sizes, out, width):
                 v = sim if kind == "sim" else pred
                 e = abs(sim - pred)
             V[i_, j_] = 100 * v; E[i_, j_] = 100 * e
-    fig, ax = plt.subplots(figsize=(width, 0.118 * len(rows) + 0.62))
-    vmax = min(20.0, float(np.nanmax(E)))
+    fig, ax = plt.subplots(figsize=(7.0 if len(kernels) > 12 else 3.4, 0.118 * len(rows) + 0.62))
+    vmax = min(20.0, max(1.0, float(np.nanmax(E))))
     im = ax.imshow(E, cmap=BLUES, vmin=0, vmax=vmax, aspect="auto")
     fs = 4.8 if len(kernels) > 12 else 5.4
     for i_ in range(len(rows)):
@@ -250,8 +254,6 @@ def size_errors(data, out):
 
 def error_cdf(out):
     errs = defaultdict(list)
-    for r in csv.DictReader(open(ROOT / "tables" / "curves.csv")):
-        pass  # curves has ratios; the pointwise errors are recomputed below
     data = load_curves()
     for (suite, kernel), d in data.items():
         model = sorted(d["model"])
@@ -293,16 +295,16 @@ def main():
     # Main figure: all Einsum kernels plus the triangular PolyBench kernels;
     # the remaining PolyBench kernels form the appendix figure.
     triangular = ["cholesky", "lu", "gramschmidt", "symm", "trmm"]
-    main_items = [("einsum", k) for k in einsum] + [("polybench", k) for k in triangular]
+    main_items = [("einsum", k) for k in einsum] + [("polybench", k) for k in triangular if k in poly]
     rest_items = [("polybench", k) for k in poly if k not in triangular]
-    mrc_grid(data, main_items, 8, "mrc-main")
-    mrc_grid(data, rest_items, 8, "mrc-appendix")
+    mrc_grid(data, main_items, "mrc-main")
+    mrc_grid(data, rest_items, "mrc-appendix")
     # Sizes at which no kernel of either suite sits on a moving cliff (per-size
     # error means/maxima are in tables/size-errors.csv); the cliffs are
     # summarized in the text and visible in the curve figures.
     sizes = [512, 8 << 10, 48 << 10, 128 << 10]
-    grouped_heatmap(data, "polybench", poly, sizes, "polybench-heatmap", width=7.0)
-    grouped_heatmap(data, "einsum", einsum, sizes, "einsum-heatmap", width=3.4)
+    grouped_heatmap(data, "polybench", poly, sizes, "polybench-heatmap")
+    grouped_heatmap(data, "einsum", einsum, sizes, "einsum-heatmap")
     size_errors(data, "size-errors")
     error_cdf("error-cdf")
     print(f"[plot] wrote {FIG}/*.pdf")

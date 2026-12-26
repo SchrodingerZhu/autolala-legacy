@@ -1,58 +1,48 @@
 #!/usr/bin/env bash
-# Entrypoint for the AutoLALA ASPLOS '27 Artifact Evaluation container.
+# Entrypoint of the AutoLALA container.
 #
-# Usage:
-#   Interactive TUI wizard (default when attached to a TTY with no args):
-#     podman run -it --rm -v "$PWD/ae-work:/work" autolala-ae:latest
+#   podman run --rm -it -v "$PWD/ae-work:/work" autolala-ae          screens
+#   podman run --rm -v "$PWD/ae-work:/work" autolala-ae run          run without screens
+#   podman run --rm -it -v "$PWD/ae-work:/work" autolala-ae bash     shell
 #
-#   CLI subcommands passed directly to `autolala-ae`:
-#     podman run --rm -v "$PWD/ae-work:/work" autolala-ae:latest env
-#     podman run --rm -v "$PWD/ae-work:/work" autolala-ae:latest status
-#     podman run --rm -v "$PWD/ae-work:/work" autolala-ae:latest demo
-#     podman run --rm -v "$PWD/ae-work:/work" autolala-ae:latest --mode quick run fa-accuracy
-#     podman run --rm -v "$PWD/ae-work:/work" autolala-ae:latest compare fa-accuracy
-#
-#   Arbitrary tools or interactive shell:
-#     podman run -it --rm -v "$PWD/ae-work:/work" autolala-ae:latest bash
-#     podman run --rm autolala-ae:latest analyzer --help
+# `bash`, `sh` and a path such as `/bin/analyzer` start that program. All other words are
+# arguments of `autolala-ae`, because `env` and `reset` are also programs in this image.
 
 set -euo pipefail
 
-export AUTOLALA_AE_ROOT="${AUTOLALA_AE_ROOT:-/opt/autolala}"
-export AUTOLALA_AE_WORK_DIR="${AUTOLALA_AE_WORK_DIR:-/work}"
-export TERM="${TERM:-xterm-256color}"
-export COLORTERM="${COLORTERM:-truecolor}"
-export SYMBOLICA_HIDE_BANNER="${SYMBOLICA_HIDE_BANNER:-1}"
-export MPLCONFIGDIR="${MPLCONFIGDIR:-/tmp/matplotlib}"
-export XDG_CACHE_HOME="${XDG_CACHE_HOME:-/tmp/.cache}"
+case "${1:-}" in
+  autolala-ae) shift ;;
+  bash | sh | */*) exec "$@" ;;
+esac
 
-mkdir -p "$AUTOLALA_AE_WORK_DIR" "$MPLCONFIGDIR" "$XDG_CACHE_HOME" 2>/dev/null || true
-
-if [[ $# -eq 0 ]]; then
-  if [[ -t 0 && -t 1 ]]; then
-    exec autolala-ae
-  fi
-
-  cat <<EOF
-AutoLALA ASPLOS '27 Artifact Evaluation Container
-  AUTOLALA_AE_ROOT     = ${AUTOLALA_AE_ROOT}
-  AUTOLALA_AE_WORK_DIR = ${AUTOLALA_AE_WORK_DIR}
-
-No interactive TTY detected. Attach a TTY to launch the Ratatui TUI wizard:
-  podman run -it --rm -v "\$PWD/ae-work:/work" autolala-ae:latest
-
-Or invoke a non-interactive CLI subcommand directly:
-  env | status | demo | run <dataset> | compare <dataset> | reset [target]
-
-EOF
-  exec autolala-ae --help
+if [[ $# -eq 0 && ! (-t 0 && -t 1) ]]; then
+  cat >&2 <<'EOF_HELP'
+The screens need a terminal. Add "-it" after "podman run", or add "run" at the end of the command
+to run everything without the screens.
+EOF_HELP
+  exit 2
 fi
 
-case "$1" in
-  tui|run|status|env|compare|demo|reset|help|-*)
-    exec autolala-ae "$@"
-    ;;
-  *)
-    exec "$@"
-    ;;
-esac
+work=$AUTOLALA_AE_WORK_DIR
+if ! probe=$(mktemp "$work/.write-test.XXXXXX" 2>/dev/null); then
+  cat >&2 <<EOF_HELP
+Cannot write to $work in the container. Mount a directory that you can write to:
+    mkdir -p ae-work
+    podman run --rm -it -v "\$PWD/ae-work:/work" autolala-ae
+On a system with SELinux, use -v "\$PWD/ae-work:/work:Z".
+EOF_HELP
+  exit 1
+fi
+rm -f "$probe"
+
+if ! mountpoint -q "$work"; then
+  cat >&2 <<EOF_HELP
+Warning: $work is not a mounted directory. The results are deleted together with the container.
+To keep them, add -v "\$PWD/ae-work:/work" after "podman run".
+EOF_HELP
+  if [[ $# -eq 0 ]]; then
+    read -rp "Press Enter to continue, or Ctrl+C to stop. "
+  fi
+fi
+
+exec autolala-ae "$@"

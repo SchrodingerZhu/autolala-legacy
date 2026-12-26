@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use indicatif::ParallelProgressIterator;
 use melior::ir::attribute::{StringAttribute, TypeAttribute};
 use melior::ir::r#type::{DimSize, MemRefType};
@@ -17,9 +17,13 @@ use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 use sysinfo::Components;
 
 use tracing::{debug, info, trace, warn};
+
+/// How long a write waits for another process that has the database locked.
+const DATABASE_BUSY_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct CoolDown {
     flag: AtomicBool,
@@ -647,8 +651,9 @@ fn extract_target<'ctx>(
 }
 
 impl Record {
-    fn insert(&self, database: &Pool<SqliteConnectionManager>) {
-        while pool_get_retry(database)
+    fn insert(&self, database: &Pool<SqliteConnectionManager>) -> Result<()> {
+        database
+            .get()?
             .execute(
                 r#"INSERT INTO records (
                     program,
@@ -684,22 +689,8 @@ impl Record {
                     self.hashed,
                 ],
             )
-            .is_err()
-        {}
-    }
-}
-
-fn pool_get_retry(
-    pool: &Pool<SqliteConnectionManager>,
-) -> r2d2::PooledConnection<SqliteConnectionManager> {
-    loop {
-        match pool.get() {
-            Ok(conn) => return conn,
-            Err(e) => {
-                debug!("Failed to get connection from pool: {e}");
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-        }
+            .with_context(|| format!("cannot store the result for {} bytes", self.d1_cache_size))?;
+        Ok(())
     }
 }
 
@@ -934,7 +925,9 @@ fn emit_perm<W: Write>(w: &mut W, total_blocks: u64) -> Result<(u32, u64)> {
 /// a per-thread preallocated record buffer, the cycle-counter read, and a
 /// `main` that sizes the buffers in a counting pass, runs the recording pass
 /// on `threads` pinned threads, and writes `<prefix>.<tid>` plus
-/// `<prefix>.meta`.
+/// `<prefix>.meta`, whose `waited` line tells how long a thread had to wait for
+/// its CPU, as a part of the run. Thread `t` is pinned to the `t`-th CPU that the process
+/// may use, so the caller selects the CPUs with the affinity mask (`taskset`).
 fn emit_threaded_preamble<W: Write>(
     w: &mut W,
     declared: &[GlobalArrayDeclaration],
@@ -950,7 +943,7 @@ fn emit_threaded_preamble<W: Write>(
     }
     let log2b = (block_size as u64).trailing_zeros();
     writeln!(w, "\n// --emit-parallel-trace-program: {threads} threads, static chunk {chunk} (0 = ceil(trip/T))")?;
-    writeln!(w, "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <pthread.h>\n#include <sched.h>")?;
+    writeln!(w, "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <pthread.h>\n#include <sched.h>\n#include <time.h>\n#include <sys/statvfs.h>")?;
     for (name, off) in &offsets {
         writeln!(w, "static const unsigned long __OFF_{name} = {off}UL;")?;
     }
@@ -986,9 +979,13 @@ fn emit_threaded_preamble<W: Write>(
     writeln!(w, "#elif defined(__aarch64__)")?;
     writeln!(w, "static inline unsigned long long __now(void) {{ unsigned long long v; __asm__ volatile(\"mrs %0, cntvct_el0\" : \"=r\"(v)); return v; }}")?;
     writeln!(w, "#else\n#error \"no cycle counter for this architecture\"\n#endif")?;
+    writeln!(w, "static void __save(const struct __Rec *buf, unsigned long n, FILE *f) {{")?;
+    writeln!(w, "\tif (fwrite(buf, sizeof(struct __Rec), n, f) != n) {{ perror(\"cannot write the trace\"); exit(1); }}")?;
+    writeln!(w, "}}")?;
+    writeln!(w, "static void __close(FILE *f) {{ if (fclose(f)) {{ perror(\"cannot write the trace\"); exit(1); }} }}")?;
     writeln!(w, "static void __flush(void) {{")?;
     writeln!(w, "\tif (!__seqf) {{ fprintf(stderr, \"record buffer overflow\\n\"); abort(); }}")?;
-    writeln!(w, "\tfwrite(__buf, sizeof(struct __Rec), __n, __seqf); __n = 0;")?;
+    writeln!(w, "\t__save(__buf, __n, __seqf); __n = 0;")?;
     writeln!(w, "}}")?;
     writeln!(w, "static inline __attribute__((always_inline)) void __rec(unsigned ref, unsigned long a) {{")?;
     writeln!(w, "\tif (__builtin_expect(__n == __cap, 0)) __flush();")?;
@@ -999,23 +996,54 @@ fn emit_threaded_preamble<W: Write>(
 
 fn emit_threaded_main<W: Write>(w: &mut W, threads: usize) -> Result<()> {
     writeln!(w, r#"
-struct __Arg {{ unsigned tid; int count; unsigned long n; struct __Rec *buf; }};
+struct __Arg {{ unsigned tid; int cpu; int pin_error; int count; unsigned long n; struct __Rec *buf; double start, end, busy; }};
+static double __seconds(clockid_t clock) {{ struct timespec t; clock_gettime(clock, &t); return t.tv_sec + 1e-9 * t.tv_nsec; }}
 static void *__run(void *p) {{
 	struct __Arg *a = (struct __Arg *)p;
-	cpu_set_t set; CPU_ZERO(&set); CPU_SET(a->tid % {threads}u, &set);
-	pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+	cpu_set_t set; CPU_ZERO(&set); CPU_SET(a->cpu, &set);
+	a->pin_error = pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+	if (a->pin_error) return 0;
 	__buf = a->buf; __n = 0; __cap = a->n + 1; __seqf = 0;
+	a->start = __seconds(CLOCK_MONOTONIC); a->busy = __seconds(CLOCK_THREAD_CPUTIME_ID);
 	__kernel(a->tid, a->count);
+	a->busy = __seconds(CLOCK_THREAD_CPUTIME_ID) - a->busy; a->end = __seconds(CLOCK_MONOTONIC);
 	a->n = __n;
 	return 0;
+}}
+static void __run_threads(struct __Arg *args) {{
+	pthread_t th[{threads}];
+	for (unsigned t = 0; t < {threads}u; t++) {{
+		int err = pthread_create(&th[t], 0, __run, &args[t]);
+		if (err) {{ fprintf(stderr, "cannot start thread %u: %s\n", t, strerror(err)); exit(1); }}
+	}}
+	for (unsigned t = 0; t < {threads}u; t++) pthread_join(th[t], 0);
+	for (unsigned t = 0; t < {threads}u; t++) if (args[t].pin_error) {{
+		fprintf(stderr, "cannot pin thread %u to CPU %d: %s\n", t, args[t].cpu, strerror(args[t].pin_error)); exit(1);
+	}}
 }}
 int main(int argc, char **argv) {{
 	if (argc < 2) {{ fprintf(stderr, "usage: %s <output prefix> [--no-seq]\n", argv[0]); return 2; }}
 	int want_seq = !(argc > 2 && strcmp(argv[2], "--no-seq") == 0);
-	struct __Arg args[{threads}]; pthread_t th[{threads}];
+	struct __Arg args[{threads}];
+	cpu_set_t allowed; unsigned cpus = 0;
+	if (sched_getaffinity(0, sizeof allowed, &allowed)) {{ perror("cannot read the CPU affinity"); return 1; }}
+	for (int c = 0; c < CPU_SETSIZE && cpus < {threads}u; c++) if (CPU_ISSET(c, &allowed)) args[cpus++].cpu = c;
+	if (cpus < {threads}u) {{ fprintf(stderr, "{threads} threads need {threads} CPUs, but this program may use only %u\n", cpus); return 1; }}
 	// pass 1: count accesses per thread, so pass 2 never reallocates
-	for (unsigned t = 0; t < {threads}u; t++) {{ args[t].tid = t; args[t].count = 1; args[t].n = 0; args[t].buf = 0; pthread_create(&th[t], 0, __run, &args[t]); }}
-	for (unsigned t = 0; t < {threads}u; t++) pthread_join(th[t], 0);
+	for (unsigned t = 0; t < {threads}u; t++) {{ args[t].tid = t; args[t].count = 1; args[t].n = 0; args[t].buf = 0; }}
+	__run_threads(args);
+	unsigned long total = 0;
+	for (unsigned t = 0; t < {threads}u; t++) total += args[t].n;
+	char path[4096];
+	snprintf(path, sizeof path, "%s.meta", argv[1]);
+	FILE *meta = fopen(path, "w"); if (!meta) {{ perror(path); return 1; }}
+	struct statvfs disk;
+	double need = (double)total * sizeof(struct __Rec) * (want_seq ? 2 : 1);
+	if (fstatvfs(fileno(meta), &disk) == 0 && (double)disk.f_bavail * disk.f_frsize < need) {{
+		fprintf(stderr, "the trace needs %.1f GiB, but only %.1f GiB are free at %s\n",
+		        need / (1ul << 30), (double)disk.f_bavail * disk.f_frsize / (1ul << 30), argv[1]);
+		return 1;
+	}}
 	for (unsigned t = 0; t < {threads}u; t++) {{
 		args[t].buf = (struct __Rec *)malloc((args[t].n + 1) * sizeof(struct __Rec));
 		if (!args[t].buf) {{ fprintf(stderr, "cannot allocate %lu records for thread %u\n", args[t].n, t); return 1; }}
@@ -1024,19 +1052,25 @@ int main(int argc, char **argv) {{
 	}}
 	// pass 2: run and record
 	unsigned long long t0 = __now();
-	for (unsigned t = 0; t < {threads}u; t++) pthread_create(&th[t], 0, __run, &args[t]);
-	for (unsigned t = 0; t < {threads}u; t++) pthread_join(th[t], 0);
+	__run_threads(args);
 	unsigned long long t1 = __now();
-	char path[4096];
-	snprintf(path, sizeof path, "%s.meta", argv[1]);
-	FILE *meta = fopen(path, "w"); if (!meta) {{ perror(path); return 1; }}
 	fprintf(meta, "threads %u\nchunk %ld\nblock %lu\nticks %llu\n", {threads}u, __chunk, __BLOCK, t1 - t0);
+	double first = args[0].start, last = args[0].end, waited = 0;
+	for (unsigned t = 1; t < {threads}u; t++) {{
+		if (args[t].start < first) first = args[t].start;
+		if (args[t].end > last) last = args[t].end;
+	}}
+	for (unsigned t = 0; t < {threads}u; t++) {{
+		double w = args[t].end - first - args[t].busy;
+		if (w > waited) waited = w;
+	}}
+	fprintf(meta, "waited %.3f\n", waited / (last - first));
 	for (unsigned k = 0; k < __NARR; k++) fprintf(meta, "array %s %lu %lu\n", __ARR_NAME[k], __ARR_OFF[k], __ARR_BYTES[k]);
 	for (unsigned r = 0; r < __NREF; r++) fprintf(meta, "ref %u %s\n", r, __REF_ARRAY[r]);
 	for (unsigned t = 0; t < {threads}u; t++) {{
 		snprintf(path, sizeof path, "%s.%u", argv[1], t);
 		FILE *f = fopen(path, "wb"); if (!f) {{ perror(path); return 1; }}
-		fwrite(args[t].buf, sizeof(struct __Rec), args[t].n, f); fclose(f);
+		__save(args[t].buf, args[t].n, f); __close(f);
 		fprintf(meta, "thread %u records %lu\n", t, args[t].n);
 		free(args[t].buf);
 	}}
@@ -1049,10 +1083,10 @@ int main(int argc, char **argv) {{
 		__buf = (struct __Rec *)malloc(__cap * sizeof(struct __Rec));
 		if (!__buf) {{ fprintf(stderr, "cannot allocate the sequential buffer\n"); return 1; }}
 		__kernel(0, 0);
-		__flush(); fclose(f); free(__buf);
+		__flush(); __close(f); free(__buf);
 		fprintf(meta, "sequential 1\n");
 	}}
-	fclose(meta);
+	__close(meta);
 	return 0;
 }}"#)?;
     Ok(())
@@ -1197,28 +1231,29 @@ fn collect_allocs(func: OperationRef) -> anyhow::Result<Vec<GlobalArrayDeclarati
 }
 
 /// cachegrind requires each cache's set count (size / (associativity *
-/// block_size)) to be a power of two. Aborts with a message naming the
+/// block_size)) to be a power of two. Fails with a message naming the
 /// offending cache and parameters if it is not — a non-power-of-two config
 /// makes valgrind refuse to run, and a silently-recorded zero row is worse
 /// than a loud failure.
-fn check_cache_geometry(name: &str, size: usize, assoc: usize, block: usize) {
-    assert!(
+fn check_cache_geometry(name: &str, size: usize, assoc: usize, block: usize) -> Result<()> {
+    ensure!(
         assoc > 0 && block > 0,
         "{name} cache: assoc and block must be > 0"
     );
     let denom = assoc * block;
-    assert!(
+    ensure!(
         size % denom == 0,
         "{name} cache size {size} is not a multiple of assoc*block ({assoc}*{block}={denom})"
     );
     let sets = size / denom;
-    assert!(
+    ensure!(
         sets.is_power_of_two(),
         "{name} cache set count {sets} = {size}/({assoc}*{block}) is not a power of two;          cachegrind will refuse this config. Pick a size/assoc/block whose set count is a          power of two, or run a valid config and derive this associativity with assoc-conv."
     );
+    Ok(())
 }
 
-fn main() {
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
@@ -1359,7 +1394,7 @@ fn main() {
             .expect("Failed to compile threaded trace program");
         assert!(status.success(), "clang++ failed to build the threaded trace program");
         info!("threaded trace program written to {}", exe.display());
-        return;
+        return Ok(());
     }
     if let Some(trace_exe) = &args.emit_trace_program {
         // Hosted build: the generator only does address arithmetic and
@@ -1377,7 +1412,7 @@ fn main() {
             "clang++ failed to build the trace generator"
         );
         info!("trace generator written to {}", trace_exe.display());
-        return;
+        return Ok(());
     }
     let output_path = workdir.path().join("test.exe");
     let status = std::process::Command::new("clang++")
@@ -1405,12 +1440,12 @@ fn main() {
         status.success(),
         "clang++ failed to build the simulated program"
     );
-    let manager = r2d2_sqlite::SqliteConnectionManager::file(&args.database);
-    let pool = r2d2::Pool::new(manager).unwrap();
-    pool.get()
-        .unwrap()
-        .execute(
-            r#"CREATE TABLE IF NOT EXISTS records (
+    // Not from the pool, which repeats a failed open for 30 seconds.
+    let conn = rusqlite::Connection::open(&args.database)
+        .with_context(|| format!("cannot open database {}", args.database.display()))?;
+    conn.busy_timeout(DATABASE_BUSY_TIMEOUT)?;
+    conn.execute(
+        r#"CREATE TABLE IF NOT EXISTS records (
             program TEXT NOT NULL,
             d1_block_size INTEGER NOT NULL,
             d1_associativity INTEGER NOT NULL,
@@ -1425,26 +1460,20 @@ fn main() {
             hashed INTEGER NOT NULL,
             PRIMARY KEY (program, d1_block_size, d1_associativity, d1_cache_size, ll_block_size, ll_associativity, ll_cache_size, hashed)
         )"#,
-            (),
-        )
-        .unwrap();
-    // CREATE TABLE IF NOT EXISTS silently keeps an old schema; without this
-    // probe, the insert-retry loop below would spin forever on a database
-    // created before the `hashed` column existed.
-    {
-        let conn = pool.get().unwrap();
-        let mut stmt = conn.prepare("PRAGMA table_info(records)").unwrap();
-        let has_hashed = stmt
-            .query_map((), |row| row.get::<_, String>(1))
-            .unwrap()
-            .filter_map(Result::ok)
-            .any(|name| name == "hashed");
-        assert!(
-            has_hashed,
-            "database {} has a pre-`hashed` records table; point --database at a new file",
-            args.database.display()
-        );
-    }
+        (),
+    )
+    .with_context(|| format!("cannot write to database {}", args.database.display()))?;
+    // CREATE TABLE IF NOT EXISTS silently keeps an old schema. Reject a database
+    // without the `hashed` column here, before the simulations start.
+    ensure!(
+        conn.column_exists(None, "records", "hashed")?,
+        "the table `records` in {} has no column `hashed`; use a new file for --database",
+        args.database.display()
+    );
+    drop(conn);
+    let manager = SqliteConnectionManager::file(&args.database)
+        .with_init(|conn| conn.busy_timeout(DATABASE_BUSY_TIMEOUT));
+    let pool = r2d2::Pool::new(manager)?;
 
     let program = args
         .input
@@ -1483,7 +1512,7 @@ fn main() {
         if !args.no_cooldown {
             s.spawn(|| cool_down.monitor_loop());
         }
-        range.into_par_iter().progress().for_each(|cache_size| {
+        let sweep = range.into_par_iter().progress().try_for_each(|cache_size| {
             cool_down.wait();
             let associativity = args
                 .d1_associativity
@@ -1493,13 +1522,13 @@ fn main() {
             // here with a message naming the parameter, rather than letting
             // valgrind fail and recording a row of zeros that reads as a real
             // (all-hit) measurement downstream.
-            check_cache_geometry("D1", cache_size, associativity, args.d1_block_size);
+            check_cache_geometry("D1", cache_size, associativity, args.d1_block_size)?;
             check_cache_geometry(
                 "LL",
                 args.ll_cache_size,
                 args.ll_associativity,
                 args.ll_block_size,
-            );
+            )?;
             let d1_string = format!(
                 "--D1={},{},{}",
                 cache_size, associativity, args.d1_block_size,
@@ -1510,6 +1539,8 @@ fn main() {
             );
             let start = std::time::Instant::now();
             let raw = std::process::Command::new(&args.valgrind_path)
+                // Without the options in ~/.valgrindrc and VALGRIND_OPTS.
+                .arg("--command-line-only=yes")
                 .arg("--tool=cachegrind")
                 .arg("--cache-sim=yes")
                 .arg("-v")
@@ -1518,7 +1549,7 @@ fn main() {
                 .arg(&output_path)
                 .current_dir(workdir.path())
                 .output()
-                .unwrap();
+                .with_context(|| format!("cannot start {}", args.valgrind_path))?;
             let process_time = start.elapsed().as_nanos() as usize;
             let output = String::from_utf8_lossy(&raw.stderr);
             info!("Valgrind output:\n{output}");
@@ -1527,7 +1558,7 @@ fn main() {
             // zero-filled row that is indistinguishable from a real all-hit
             // result. "did not measure" and "measured zero" are different facts.
             if !raw.status.success() {
-                panic!(
+                bail!(
                     "valgrind failed for {program} (exit {:?}); not recording. \
                      stderr:\n{output}",
                     raw.status.code()
@@ -1554,7 +1585,7 @@ fn main() {
             let (total_access, d1_miss_count, ll_miss_count) =
                 match (total_access, d1_miss_count, ll_miss_count) {
                     (Some(t), Some(d), Some(l)) => (t, d, l),
-                    _ => panic!(
+                    _ => bail!(
                         "valgrind produced no parseable cache summary for {program}; \
                          not recording. stderr:\n{output}"
                     ),
@@ -1574,8 +1605,9 @@ fn main() {
                 process_time,
                 hashed: args.hash,
             };
-            record.insert(&pool);
+            record.insert(&pool)
         });
         cool_down.finish();
-    });
+        sweep
+    })
 }

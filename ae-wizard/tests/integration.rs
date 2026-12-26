@@ -2,22 +2,18 @@ use std::fs;
 use std::path::PathBuf;
 
 use chrono::Utc;
-use image::{DynamicImage, Rgb, RgbImage};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use tempfile::tempdir;
 
 use ae_wizard::config::{default_parallel_config, validate_and_clamp};
-use ae_wizard::datasets::{
-    build_overview, default_plots_for, load_reference_metrics, stages_for,
-};
+use ae_wizard::datasets::{build_overview, default_plots_for, stages_for};
 use ae_wizard::db::{StateDb, sha256_file};
 use ae_wizard::demo::available_demo_kernels;
 use ae_wizard::env::detect_environment;
-use ae_wizard::graphics::{GraphicsEngine, render_image_to_ascii};
-use ae_wizard::types::{
-    CheckpointRecord, CurvePoint, CurveSeries, DatasetId, GraphicsMode, RunMode, StageStatus,
-};
+use ae_wizard::graphics::{GraphicsEngine, Picture};
+use ae_wizard::reference::figure_png;
+use ae_wizard::types::{CheckpointRecord, DatasetId, GraphicsMode, RunMode, StageStatus};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -191,95 +187,26 @@ fn environment_and_safe_parallelism_defaults() {
 }
 
 #[test]
-fn terminfo_and_graphics_dispatch() {
+fn paper_figures_are_visible_in_a_7_bit_terminal() {
     let engine = GraphicsEngine::detect(GraphicsMode::Ascii, false);
-    assert_eq!(
-        engine.capabilities().active_mode,
-        GraphicsMode::Ascii,
-        "explicit GraphicsMode::Ascii must select ASCII backend"
-    );
-
-    // A square image with 2:1 (cols:rows) cell dimensions matches DEFAULT_FONT_SIZE (10x20)
-    // aspect ratio exactly, yielding exact target dimensions with pure 7-bit ASCII output.
-    let img = DynamicImage::ImageRgb8(RgbImage::from_fn(64, 64, |x, y| {
-        let v = ((x * 4 + y * 4) / 2).min(255) as u8;
-        Rgb([v, v, v])
-    }));
-    let cols: u16 = 40;
-    let rows: u16 = 20;
-    let ascii_lines = render_image_to_ascii(&img, cols, rows, false);
-
-    assert_eq!(
-        ascii_lines.len(),
-        usize::from(rows),
-        "ASCII output row count must match requested rows"
-    );
-    for (row_idx, line) in ascii_lines.iter().enumerate() {
-        assert_eq!(
-            line.chars().count(),
-            usize::from(cols),
-            "ASCII output column count at row {row_idx} must match requested cols"
-        );
-        assert!(
-            line.bytes().all(|b| b.is_ascii() && !b.is_ascii_control()),
-            "row {row_idx} contains non-ASCII or control characters: {line:?}"
-        );
+    for id in ["mrc-main", "error-cdf", "size-scaling"] {
+        let mut picture = Picture::decode(figure_png(id).expect("embedded figure")).expect("PNG");
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                engine.render_picture(frame, frame.area(), &mut picture);
+                engine.adapt(frame.buffer_mut());
+            })
+            .expect("draw the figure");
+        let text: String =
+            terminal.backend().buffer().content().iter().map(|cell| cell.symbol()).collect();
+        assert!(text.is_ascii(), "{id}");
+        assert!(text.chars().filter(|c| *c != ' ').count() > 40, "{id}");
     }
-
-    // Render live miss-ratio curves into a headless Ratatui TestBackend without panicking.
-    let series = vec![
-        CurveSeries {
-            name: "Predicted MRC".to_string(),
-            points: vec![
-                CurvePoint { x: 0.5, y: 45.0 },
-                CurvePoint { x: 4.0, y: 12.5 },
-                CurvePoint { x: 32.0, y: 3.2 },
-                CurvePoint { x: 256.0, y: 0.4 },
-            ],
-            dashed: false,
-        },
-        CurveSeries {
-            name: "Cachegrind".to_string(),
-            points: vec![
-                CurvePoint { x: 0.5, y: 44.8 },
-                CurvePoint { x: 4.0, y: 12.6 },
-                CurvePoint { x: 32.0, y: 3.2 },
-                CurvePoint { x: 256.0, y: 0.4 },
-            ],
-            dashed: true,
-        },
-    ];
-
-    let backend = TestBackend::new(80, 24);
-    let mut terminal = Terminal::new(backend).expect("create ratatui TestBackend terminal");
-    terminal
-        .draw(|frame| {
-            let area = frame.area();
-            engine.render_curves(
-                frame,
-                area,
-                "Fully Associative MRC",
-                "Cache Size (KiB)",
-                "Miss Ratio (%)",
-                &series,
-            );
-        })
-        .expect("render_curves should succeed without panicking");
-
-    let buffer = terminal.backend().buffer();
-    let rendered_text: String = buffer
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
-    assert!(
-        rendered_text.contains("Fully Associative MRC"),
-        "rendered chart buffer should include the chart title"
-    );
 }
 
 #[test]
-fn dataset_catalog_and_reference_baselines() {
+fn dataset_catalog_is_complete() {
     let tmp = tempdir().expect("create temp work dir");
     let env = detect_environment(Some(repo_root()), Some(tmp.path().to_path_buf()));
     let db = StateDb::open_in_memory().expect("open in-memory StateDb");
@@ -324,18 +251,6 @@ fn dataset_catalog_and_reference_baselines() {
             assert_eq!(overview.completed_items(), 0);
             assert!(overview.total_items() > 0);
         }
-
-        let ref_metrics = load_reference_metrics(dataset, &env);
-        assert!(
-            !ref_metrics.is_empty(),
-            "dataset `{dataset}` must load paper reference metrics from new-data/"
-        );
-        assert!(
-            ref_metrics
-                .iter()
-                .all(|m| m.dataset == dataset && m.reference.is_some_and(f64::is_finite)),
-            "all loaded reference metrics for `{dataset}` must have finite reference values"
-        );
     }
 }
 

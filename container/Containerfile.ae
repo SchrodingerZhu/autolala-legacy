@@ -5,16 +5,13 @@
 #   podman build -f container/Containerfile.ae -t autolala-ae:latest .
 #   docker build -f container/Containerfile.ae -t autolala-ae:latest .
 #
-# Launch interactive Ratatui TUI wizard:
-#   podman run -it --rm -v "$PWD/ae-work:/work" autolala-ae:latest
-#
-# Run non-interactive CLI subcommands:
-#   podman run --rm -v "$PWD/ae-work:/work" autolala-ae:latest env
-#   podman run --rm -v "$PWD/ae-work:/work" autolala-ae:latest --mode quick run fa-accuracy
-#   podman run --rm -v "$PWD/ae-work:/work" autolala-ae:latest compare fa-accuracy
+# Start the screens, or run everything without them:
+#   mkdir -p ae-work
+#   podman run --rm -it -v "$PWD/ae-work:/work" autolala-ae
+#   podman run --rm -v "$PWD/ae-work:/work" autolala-ae run
 
 # ------------------------------------------------------------------ builder
-FROM docker.io/nixos/nix:latest AS builder
+FROM docker.io/nixos/nix:2.31.5 AS builder
 
 ARG NIX_EXTRA_SUBSTITUTERS=""
 ARG NIX_EXTRA_TRUSTED_PUBLIC_KEYS=""
@@ -94,9 +91,8 @@ RUN nix build --print-build-logs "path:/src#container.passthru.rootfs" -o /tmp/a
     && mkdir -p /staging/tmp /staging/var/tmp /staging/work \
     && chmod 1777 /staging/tmp /staging/var/tmp \
     && chmod 0777 /staging/work \
-    && nix-store -qR "$rootfs_store" | while IFS= read -r store_path; do \
-         cp -a "$store_path" /staging/nix/store/; \
-       done
+    && nix-store -qR "$rootfs_store" > /tmp/closure \
+    && xargs cp -a -t /staging/nix/store < /tmp/closure
 
 # ------------------------------------------------------------------ runtime
 FROM scratch
@@ -109,6 +105,7 @@ COPY --from=builder /staging /
 
 ENV AUTOLALA_AE_ROOT=/opt/autolala \
     AUTOLALA_AE_WORK_DIR=/work \
+    LANG=C.UTF-8 \
     TERM=xterm-256color \
     COLORTERM=truecolor \
     SYMBOLICA_HIDE_BANNER=1 \
@@ -125,7 +122,6 @@ ENV AUTOLALA_AE_ROOT=/opt/autolala \
     REPLAY=/bin/psample-replay \
     DINERO=/bin/dineroIV
 
-VOLUME ["/work"]
 WORKDIR /work
 
-ENTRYPOINT ["/usr/local/bin/entrypoint-ae.sh"]
+ENTRYPOINT ["/bin/tini", "--", "/usr/local/bin/entrypoint-ae.sh"]

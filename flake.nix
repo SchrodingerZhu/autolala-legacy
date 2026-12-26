@@ -171,7 +171,10 @@
               stdenv.cc.cc.lib
               llvmPkgs.libllvm.lib
               llvmPkgs.mlir
-            ] ++ valgrindPkg;
+            ]
+            ++ valgrindPkg
+            # `hwcounters` reads the counters of an Arm Cortex-X925.
+            ++ lib.optionals pkgs.stdenv.hostPlatform.isAarch64 perfPkg;
           };
 
           commonBuildEnv = {

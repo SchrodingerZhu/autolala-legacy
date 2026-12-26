@@ -1,786 +1,627 @@
-use std::collections::HashMap;
-use std::path::Path;
-use std::path::PathBuf;
+//! The command line, and the commands that print a text and end.
+
+use std::fmt::Write as _;
+use std::io::{self, ErrorKind, IsTerminal, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::str::FromStr;
-use std::sync::mpsc;
-use std::thread;
-use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use anyhow::{Context, Result, anyhow, bail};
+use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
+use clap::{Args, Parser, Subcommand};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use unicode_width::UnicodeWidthStr;
 
-use crate::cancel::CancelHandle;
-use crate::datasets;
-use crate::db::StateDb;
+use crate::cancel::{CancelHandle, cancel_on_signals};
+use crate::datasets::{catalog::dataset_work_dir, runner};
+use crate::db::{RunLock, StateDb};
 use crate::demo;
 use crate::env;
 use crate::graphics::GraphicsEngine;
+use crate::headless::approximate_duration;
+use crate::license::{self, LicenseRequest, LicenseRequestKind};
+use crate::session::{self, Estimate, Estimator, Scope, Step};
 use crate::types::{
-    DatasetId, EnvInfo, GraphicsMode, LogLevel, MetricComparison, MetricVerdict, ParallelConfig,
-    RunMode, StageStatus, WorkerEvent,
+    CheckpointRecord, DatasetId, EnvInfo, GraphicsMode, ParallelConfig, RunMode, StageStatus,
 };
 
-/// Interactive Artifact Evaluation wizard, checkpointed pipeline runner,
-/// and symbolic derivation demo for AutoLALA (ASPLOS '27).
+/// Name of the checkpoint database in the work directory.
+pub const STATE_FILE: &str = "state.sqlite";
+const OUTPUT_WIDTH: usize = 80;
+
+/// Reproduce the measured tables and figures of the AutoLALA paper
+///
+/// `autolala-ae run` does everything: it runs the experiments, compares the
+/// results with the paper, and writes a report. `autolala-ae` without a command
+/// does the same on interactive screens.
 #[derive(Debug, Parser)]
-#[command(
-    name = "autolala-ae",
-    version,
-    about = "AutoLALA ASPLOS '27 Artifact Evaluation Wizard & CLI",
-    long_about = "Interactive Ratatui TUI wizard and scriptable CLI for reproducing all 6 plotted ASPLOS '27 AutoLALA datasets, comparing metrics against paper references, inspecting figures in-terminal, and walking through symbolic cache derivations."
-)]
+#[command(name = "autolala-ae", version, after_help = EXAMPLES, verbatim_doc_comment)]
 pub struct Cli {
-    /// Override the AutoLALA repository root directory.
-    #[arg(long, global = true, value_name = "PATH")]
-    pub repo_root: Option<PathBuf>,
+    #[command(subcommand)]
+    pub command: Option<Command>,
 
-    /// Override the AE wizard working/state directory (SQLite checkpoints, logs, outputs).
-    #[arg(long, global = true, value_name = "PATH")]
-    pub work_dir: Option<PathBuf>,
-
-    /// Execution mode preset: quick (Kick-the-Tires) or full (complete paper dataset).
-    #[arg(long, global = true, value_name = "quick|full")]
+    /// Quick check or full data only [default: both]
+    #[arg(
+        long, global = true, ignore_case = true, hide_possible_values = true,
+        value_name = "quick|full", help_heading = GENERAL,
+        value_parser = named(&["quick", "full"], RunMode::from_str)
+    )]
     pub mode: Option<RunMode>,
 
-    /// Override parallel simulator/worker job count (Cachegrind / Dinero IV / traces).
-    #[arg(long, global = true, value_name = "N")]
+    /// Results and saved progress [default: ae-work]
+    #[arg(long, global = true, value_name = "DIR", help_heading = GENERAL)]
+    pub work_dir: Option<PathBuf>,
+
+    /// AutoLALA repository [default: found automatically]
+    #[arg(long, global = true, value_name = "DIR", help_heading = GENERAL)]
+    pub repo_root: Option<PathBuf>,
+
+    /// Simulations at the same time [default: automatic]
+    #[arg(long, global = true, value_name = "N", help_heading = GENERAL)]
     pub jobs: Option<usize>,
 
-    /// Override parallel AutoLALA symbolic analyzer job count.
-    #[arg(long, global = true, value_name = "N")]
+    /// Derivations at the same time (needs a license)
+    #[arg(long, global = true, value_name = "N", help_heading = GENERAL)]
     pub analyzer_jobs: Option<usize>,
 
-    /// Terminal graphics backend for in-terminal plot viewing.
+    /// How the screens draw figures [default: auto]
+    ///
+    /// auto, kitty, sixel, iterm2, halfblocks, braille or ascii
     #[arg(
-        long,
-        global = true,
-        value_name = "auto|kitty|sixel|iterm2|halfblocks|braille|ascii",
-        default_value = "auto"
+        long, global = true, ignore_case = true, hide_possible_values = true,
+        hide_default_value = true, value_name = "MODE", default_value = "auto",
+        help_heading = GENERAL, value_parser = named(
+            &["auto", "kitty", "sixel", "iterm2", "halfblocks", "braille", "ascii"],
+            GraphicsMode::from_str,
+        )
     )]
     pub graphics: GraphicsMode,
 
-    /// Shortcut for `--graphics ascii` (pure ASCII mode for minimal terminals).
-    #[arg(long, global = true, default_value_t = false)]
+    /// Same as `--graphics ascii`
+    #[arg(long, global = true, help_heading = GENERAL)]
     pub ascii: bool,
-
-    /// Subcommand to execute (defaults to interactive `tui` when omitted).
-    #[command(subcommand)]
-    pub command: Option<Command>,
 }
+
+const GENERAL: &str = "Options for all commands";
+
+const EXAMPLES: &str = "Examples:
+  autolala-ae run                 Run everything, then show the results
+  autolala-ae --mode quick run    Run only the quick check
+  autolala-ae run cost            Run one dataset
+  autolala-ae status              Show what is complete and the time left
+  autolala-ae report cost         Show the values of one dataset";
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Launch the interactive Ratatui artifact evaluation wizard (default).
-    Tui,
-
-    /// Run (or resume) a reproducible dataset pipeline with live progress and partial metrics.
+    /// Run everything, compare it with the paper, and write a report
+    ///
+    /// The quick check comes first and gives results after some minutes. The full
+    /// data of the paper follow. Ctrl+C stops the run, and the same command
+    /// continues it.
+    ///
+    /// Exit status:
+    ///   0    All steps ran. This includes values that differ from the paper.
+    ///   1    A step failed, or the run did not start.
+    ///   130  The run was stopped.
+    #[command(verbatim_doc_comment)]
     Run {
-        /// Dataset to run (fa-accuracy, associativity, cost, parallel-hw, hwcounters).
-        dataset: DatasetId,
+        /// Dataset to run
+        #[arg(default_value = "all", ignore_case = true, value_parser = selection())]
+        dataset: Selection,
 
-        /// Clear existing SQLite checkpoints for this dataset & mode before running.
-        #[arg(long, default_value_t = false)]
+        /// Delete the earlier results of these datasets first
+        #[arg(long)]
         reset: bool,
     },
 
-    /// Print SQLite checkpoint status and progress across all 5 datasets.
-    Status,
+    /// Compare the results on disk with the paper, without a run
+    #[command(alias = "compare")]
+    Report {
+        /// Print all compared values of this dataset
+        #[arg(ignore_case = true, value_parser = selection())]
+        dataset: Option<Selection>,
 
-    /// Print detected hardware, software toolchain, terminfo, and default parallelism settings.
-    Env,
-
-    /// Print metric comparison table (Reproduced vs. Paper Reference + verdicts + explanations).
-    Compare {
-        /// Dataset to compare (fa-accuracy, associativity, cost, parallel-hw, hwcounters).
-        dataset: DatasetId,
+        /// Print all compared values
+        #[arg(long)]
+        details: bool,
     },
 
-    /// Run and print the step-by-step symbolic cache derivation walkthrough on a kernel.
+    /// Show what is complete, what failed, and the time left
+    Status,
+
+    /// Show the machine, the settings, and which datasets can run
+    ///
+    /// These variables select other programs: ANALYZER, RUNNER (cachegrind-runner),
+    /// ASSOC_CONV, MRC, REPLAY (psample-replay), DINERO, PYTHON3 and PERF.
+    ///
+    /// The exit status is 1 when a dataset cannot run on this machine.
+    #[command(verbatim_doc_comment)]
+    Env,
+
+    /// Derive the miss-ratio curve of one kernel and explain each step
     Demo {
-        /// Kernel id or path (default: vector_outer_product).
+        /// Name of a kernel, or path of an .mlir file
         #[arg(default_value = "vector_outer_product")]
         kernel: String,
 
-        /// Disable `--infinite-repeat` (single-run cold-start mode instead of steady-state).
-        #[arg(long, default_value_t = false)]
+        /// Run the kernel once and count its cold misses
+        #[arg(long)]
         no_infinite_repeat: bool,
 
-        /// Target cache set-associativity (e.g., 1 for FA, 4, 8, 12, 16).
-        #[arg(long, default_value_t = 1)]
+        /// Ways of the cache; 1 is fully associative
+        #[arg(long, value_name = "N", default_value_t = 1, value_parser = positive)]
         assoc: usize,
 
-        /// Cache line block size in array elements (default: 8 elements = 64 B for f64).
-        #[arg(long, default_value_t = 8)]
+        /// Array elements (8 bytes each) in a cache line
+        #[arg(long, value_name = "N", default_value_t = 8, value_parser = positive)]
         block_size: usize,
     },
 
-    /// Clear SQLite checkpoints for the active run mode (`all` or a specific dataset id).
+    /// Delete results and saved progress
+    ///
+    /// Without `--mode`, this deletes the quick and the full results.
     Reset {
-        /// Target dataset id or `all`.
-        #[arg(default_value = "all")]
-        target: String,
+        /// Dataset to delete
+        #[arg(default_value = "all", ignore_case = true, value_parser = selection())]
+        dataset: Selection,
+
+        /// Do not ask for confirmation
+        #[arg(long, short)]
+        yes: bool,
     },
 
-    /// Request or apply an optional Symbolica license key via the Rust Symbolica API.
-    License {
-        /// Request a free non-commercial hobbyist license key via Symbolica's API.
-        #[arg(long, default_value_t = false)]
-        request_hobbyist: bool,
+    /// Show, request, save or delete the optional Symbolica license
+    ///
+    /// You do not need a license: a run without it gives the same results. With a
+    /// license, several derivations can run at the same time.
+    #[command(verbatim_doc_comment)]
+    License(LicenseArgs),
 
-        /// Request a free 30-day trial license key via Symbolica's API.
-        #[arg(long, default_value_t = false)]
-        request_trial: bool,
+    /// Open the interactive screens (the default)
+    Tui,
 
-        /// Resend an existing license key to your registered email via Symbolica's API.
-        #[arg(long, default_value_t = false)]
-        resend: bool,
+    #[command(name = license::CHECK_COMMAND, hide = true)]
+    CheckLicense,
+}
 
-        /// Full name (used with `--request-hobbyist` or `--request-trial`).
-        #[arg(long, value_name = "NAME")]
-        name: Option<String>,
+#[derive(Debug, Default, Args)]
+pub struct LicenseArgs {
+    /// Save a key. Without KEY, ask for it or read standard input
+    ///
+    /// Do not write the key on the command line. Other users and the
+    /// history of your shell can show it.
+    #[arg(
+        long, group = "action", value_name = "KEY", num_args = 0..=1,
+        default_missing_value = "-", verbatim_doc_comment
+    )]
+    pub set: Option<String>,
 
-        /// Email address (used with `--request-hobbyist`, `--request-trial`, or `--resend`).
-        #[arg(long, value_name = "EMAIL")]
-        email: Option<String>,
+    /// Delete the saved key
+    #[arg(long, group = "action")]
+    pub clear: bool,
 
-        /// Organization or university (used with `--request-trial`).
-        #[arg(long, value_name = "ORG")]
-        company: Option<String>,
+    /// Request a free key for non-commercial use
+    #[arg(long, group = "action", requires_all = ["name", "email"])]
+    pub request_hobbyist: bool,
 
-        /// Store an existing Symbolica license key in local SQLite settings.
-        #[arg(long, value_name = "KEY")]
-        set: Option<String>,
+    /// Request a free 30-day trial key
+    #[arg(long, group = "action", requires_all = ["name", "email", "company"])]
+    pub request_trial: bool,
 
-        /// Remove a stored Symbolica license key and restore analyzer_jobs=1.
-        #[arg(long, default_value_t = false)]
-        clear: bool,
-    },
+    /// Request your existing key again
+    #[arg(long, group = "action", requires = "email")]
+    pub resend: bool,
+
+    /// Your full name, sent to symbolica.io
+    #[arg(long, requires = "action")]
+    pub name: Option<String>,
+
+    /// Your email address, sent to symbolica.io
+    #[arg(long, requires = "action")]
+    pub email: Option<String>,
+
+    /// Your organization, sent to symbolica.io
+    #[arg(long, requires = "action")]
+    pub company: Option<String>,
+}
+
+/// The datasets that a command works on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selection(pub Vec<DatasetId>);
+
+fn selection() -> impl TypedValueParser<Value = Selection> {
+    let all = PossibleValue::new("all").help("All five datasets");
+    let datasets = DatasetId::ALL
+        .map(|d| PossibleValue::new(d.as_str()).aliases(d.aliases()).help(d.display_name()));
+    PossibleValuesParser::new(std::iter::once(all).chain(datasets)).try_map(|name| {
+        if name.eq_ignore_ascii_case("all") {
+            return Ok(Selection(DatasetId::ALL.to_vec()));
+        }
+        name.parse().map(|dataset| Selection(vec![dataset]))
+    })
+}
+
+/// Accept `names`, and suggest one of them for a typing error.
+fn named<T: Clone + Send + Sync + 'static>(
+    names: &'static [&'static str],
+    parse: fn(&str) -> Result<T, String>,
+) -> impl TypedValueParser<Value = T> {
+    PossibleValuesParser::new(names).try_map(move |name| parse(&name))
+}
+
+fn positive(value: &str) -> Result<usize, String> {
+    match value.parse() {
+        Ok(0) => Err("the value must be 1 or more".to_string()),
+        Ok(number) => Ok(number),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 impl Cli {
     pub fn effective_graphics_mode(&self) -> GraphicsMode {
-        if self.ascii {
-            GraphicsMode::Ascii
-        } else {
-            self.graphics
+        if self.ascii { GraphicsMode::Ascii } else { self.graphics }
+    }
+
+    pub fn scope(&self) -> Scope {
+        match self.mode {
+            None => Scope::Everything,
+            Some(RunMode::Quick) => Scope::Quick,
+            Some(RunMode::Full) => Scope::Full,
         }
     }
+}
 
-    pub fn is_tui(&self) -> bool {
-        matches!(self.command, None | Some(Command::Tui))
+// ---------------------------------------------------------------------------------------------
+// Text output
+// ---------------------------------------------------------------------------------------------
+
+/// Write `text` to standard output. A reader that stops early, such as `head`, is not an error.
+pub fn print(text: &str) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    match stdout.write_all(text.as_bytes()).and_then(|()| stdout.flush()) {
+        Err(err) if err.kind() != ErrorKind::BrokenPipe => {
+            Err(err).context("cannot write to standard output")
+        }
+        _ => Ok(()),
     }
 }
 
-/// Format a duration in seconds into a compact human-readable string.
-pub fn format_duration(secs: f64) -> String {
-    if !secs.is_finite() || secs < 0.0 {
-        return "--".to_string();
+/// Write a message to standard error. Nothing can be done when that fails.
+pub fn print_error(text: &str) {
+    let _ = writeln!(io::stderr(), "{text}");
+}
+
+/// Break `text` at spaces into lines of 80 columns. The first line starts with `first`, the others
+/// with `rest`.
+pub fn wrap(text: &str, first: &str, rest: &str) -> String {
+    let mut out = first.to_string();
+    let mut width = first.width();
+    let mut line_is_empty = true;
+    for word in text.split_whitespace() {
+        let space = usize::from(!line_is_empty);
+        if !line_is_empty && width + space + word.width() > OUTPUT_WIDTH {
+            let _ = write!(out, "\n{rest}{word}");
+            width = rest.width() + word.width();
+        } else {
+            let _ = write!(out, "{}{word}", " ".repeat(space));
+            width += space + word.width();
+        }
+        line_is_empty = false;
     }
-    if secs < 60.0 {
-        format!("{secs:.1}s")
-    } else if secs < 3600.0 {
-        let total = secs.round() as u64;
-        format!("{}m {:02}s", total / 60, total % 60)
+    out
+}
+
+/// Program output as one line of plain text: without color codes and control characters.
+pub fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // `ESC [`, parameters, and one final letter.
+            if chars.next() == Some('[') {
+                chars.by_ref().find(char::is_ascii_alphabetic);
+            }
+        } else if c.is_control() {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The start of a long message.
+pub fn shorten(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((end, _)) => format!("{} ...", text[..end].trim_end()),
+        None => text.to_string(),
+    }
+}
+
+/// Ask a question on the terminal and return the answer.
+fn ask(question: &str) -> Result<String> {
+    print(question)?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(answer.trim().to_string())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------------------------
+
+/// Open the saved progress, or say why this is not possible and what to do.
+pub fn open_state(work_dir: &Path) -> Result<StateDb> {
+    use rusqlite::ErrorCode;
+
+    let path = work_dir.join(STATE_FILE);
+    StateDb::open(&path).map_err(|err| {
+        let code = err
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<rusqlite::Error>())
+            .and_then(rusqlite::Error::sqlite_error_code);
+        let advice = match code {
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
+                "Another program uses the file. Close that program and try again."
+            }
+            Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt) => {
+                "The file is damaged. Move it to another place and run the command again. The next run then starts from the beginning."
+            }
+            Some(ErrorCode::CannotOpen | ErrorCode::ReadOnly | ErrorCode::PermissionDenied) => {
+                "You have no write permission. Change the permissions, or select another directory with --work-dir."
+            }
+            Some(ErrorCode::DiskFull) => "The disk is full. Free some space and try again.",
+            _ => return err.context(format!("cannot open {}", path.display())),
+        };
+        anyhow!("cannot open {}. {advice}", path.display())
+    })
+}
+
+/// The saved progress without a change on disk: a work directory that does not exist yet has none.
+pub fn open_existing_state(work_dir: &Path) -> Result<StateDb> {
+    if work_dir.join(STATE_FILE).exists() { open_state(work_dir) } else { StateDb::open_in_memory() }
+}
+
+struct ModeState {
+    estimate: Estimate,
+    failed: Vec<(DatasetId, Vec<CheckpointRecord>)>,
+}
+
+pub fn run_status(env_info: &EnvInfo, cfg: &ParallelConfig, db: &StateDb) -> Result<()> {
+    let mut out = format!("Results directory: {}\n\n", env_info.work_dir.display());
+    let _ = writeln!(out, "{:<15}{:<32}Full data", "", "Quick check");
+    let _ = writeln!(out, "{:<15}{:<11}{:<21}{:<11}Time left", "Dataset", "Steps", "Time left", "Steps");
+
+    let states = [Scope::Quick, Scope::Full].map(|scope| -> Result<ModeState> {
+        let steps = session::plan(scope, &DatasetId::ALL);
+        let estimate = Estimator::default().estimate(&steps, env_info, cfg, db)?;
+        let failed = steps
+            .iter()
+            .map(|step| {
+                let mut records = db.load_dataset_checkpoints(step.dataset, step.mode)?;
+                records.retain(|r| r.status == StageStatus::Failed);
+                Ok((step.dataset, records))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(ModeState { estimate, failed })
+    });
+    let [quick, full] = states;
+    let states = [quick?, full?];
+
+    for (index, dataset) in DatasetId::ALL.into_iter().enumerate() {
+        let _ = write!(out, "{:<15}", dataset.as_str());
+        let mut line = String::new();
+        for state in &states {
+            let step = &state.estimate.steps[index];
+            let failed = state.failed[index].1.len();
+            let time = if step.done_items == step.total_items {
+                "complete".to_string()
+            } else if failed > 0 {
+                format!("{}, {failed} failed", approximate_duration(step.remaining_seconds))
+            } else {
+                approximate_duration(step.remaining_seconds)
+            };
+            let steps = format!("{}/{}", step.done_items, step.total_items);
+            let _ = write!(line, "{steps:<11}{time:<21}");
+        }
+        let _ = writeln!(out, "{}", line.trim_end());
+    }
+    let totals = states.each_ref().map(|s| match s.estimate.remaining_seconds() {
+        0.0 => "complete".to_string(),
+        seconds => approximate_duration(seconds),
+    });
+    let _ = writeln!(out, "{:<26}{:<32}{}\n", "Total", totals[0], totals[1]);
+
+    let left: f64 = states.iter().map(|s| s.estimate.remaining_seconds()).sum();
+    let active = RunLock::holder(&env_info.work_dir);
+    if let Some(process) = &active {
+        let _ = writeln!(out, "A run is active (process {process}).{}", running_items(db)?);
+    }
+    for (state, mode) in states.iter().zip(["quick", "full"]) {
+        for (dataset, records) in state.failed.iter().filter(|(_, r)| !r.is_empty()) {
+            let first = &records[0];
+            let reason = plain(first.error_msg.as_deref().unwrap_or("no reason was saved"));
+            let text = format!(
+                "{} of {dataset} ({mode}) failed. {} {}: {}",
+                count(records.len(), "step"),
+                first.stage_id,
+                first.item_key,
+                shorten(&reason, 300)
+            );
+            let _ = writeln!(out, "{}", wrap(&text, "", "  "));
+        }
+    }
+    let next = if active.is_some() {
+        format!("All remaining steps need about {}.", approximate_duration(left))
+    } else if left > 0.0 {
+        let any_failed = states.iter().flat_map(|s| &s.failed).any(|(_, r)| !r.is_empty());
+        let steps = if any_failed { "failed and the remaining steps" } else { "remaining steps" };
+        format!("`autolala-ae run` does the {steps} in about {}.", approximate_duration(left))
     } else {
-        let total = secs.round() as u64;
-        format!("{}h {:02}m", total / 3600, (total % 3600) / 60)
-    }
+        "All steps are complete. `autolala-ae report` shows the results.".to_string()
+    };
+    let _ = writeln!(out, "{}", wrap(&next, "", ""));
+    print(&out)
 }
 
-/// Format an optional metric numeric value alongside its unit.
-pub fn format_metric_value(val: Option<f64>, unit: &str, ascii: bool) -> String {
-    let Some(v) = val else {
-        return if ascii { "--" } else { "—" }.to_string();
-    };
-    if !v.is_finite() {
-        return "n/a".to_string();
-    }
-    let num = if unit == "%" {
-        format!("{v:.2}")
-    } else if v.abs() >= 1000.0 {
-        format!("{v:.1}")
-    } else if v.abs() < 0.01 && v != 0.0 {
-        format!("{v:.4}")
-    } else if (v - v.round()).abs() < 1e-6 && v.abs() < 1e6 {
-        format!("{v:.0}")
-    } else {
-        format!("{v:.3}")
-    };
-    match unit {
-        "" => num,
-        "%" | "x" | "×" => format!("{num}{unit}"),
-        _ => format!("{num} {unit}"),
-    }
-}
-
-/// Format an optional signed delta alongside its unit.
-pub fn format_delta(delta: Option<f64>, unit: &str, ascii: bool) -> String {
-    let Some(d) = delta else {
-        return if ascii { "--" } else { "—" }.to_string();
-    };
-    if !d.is_finite() {
-        return "n/a".to_string();
-    }
-    let sign = if d > 0.0 { "+" } else { "" };
-    let formatted = format_metric_value(Some(d), unit, ascii);
-    format!("{sign}{formatted}")
-}
-
-/// Print SQLite checkpoint status & progress across all 5 datasets.
-pub fn run_status(env_info: &EnvInfo, cfg: &ParallelConfig, db: &StateDb, ascii: bool) -> Result<()> {
-    println!(
-        "AutoLALA ASPLOS '27 AE Status  [mode: {} | sim_jobs={} | analyzer_jobs={}]",
-        cfg.run_mode.label(),
-        cfg.sim_jobs,
-        cfg.analyzer_jobs
-    );
-    println!("Repo root : {}", env_info.repo_root.display());
-    println!("Work dir  : {}", env_info.work_dir.display());
-    println!();
-
-    let sep = if ascii {
-        "----------------------------------------------------------------------------------------"
-    } else {
-        "────────────────────────────────────────────────────────────────────────────────────────"
-    };
-    println!(
-        "{:<15} {:<30} {:<14} {:<10} {:<12} Est. Duration",
-        "Dataset", "Title", "Progress", "Items", "Status"
-    );
-    println!("{sep}");
-
-    for dataset in DatasetId::ALL {
-        let overview = datasets::build_overview(dataset, cfg.run_mode, env_info, db)
-            .with_context(|| format!("failed to build overview for {}", dataset.as_str()))?;
-        let ratio = overview.overall_ratio();
-        let pct = (ratio * 100.0).round() as u32;
-        let bar = render_cli_bar(ratio, 8, ascii);
-        let completed = overview.completed_items();
-        let total = overview.total_items();
-
-        let status = summarize_dataset_status(&overview.stages);
-        println!(
-            "{:<15} {:<30} {} {:>3}% {:>4}/{:<5} {:<12} {}",
-            dataset.as_str(),
-            truncate_str(dataset.display_name(), 29),
-            bar,
-            pct,
-            completed,
-            total,
-            status,
-            dataset.estimated_duration_hint(cfg.run_mode)
+/// The steps that the active run does now.
+fn running_items(db: &StateDb) -> Result<String> {
+    let mut items = Vec::new();
+    for step in session::plan(Scope::Everything, &DatasetId::ALL) {
+        items.extend(
+            db.load_dataset_checkpoints(step.dataset, step.mode)?
+                .into_iter()
+                .filter(|r| r.status == StageStatus::Running)
+                .map(|r| format!("  {} {}: {} {}", r.mode, r.dataset, r.stage_id, r.item_key)),
         );
     }
-
-    println!("{sep}");
-    println!("Tip: Run `autolala-ae run <dataset>` to execute/resume, or `autolala-ae` for the interactive wizard.");
-    Ok(())
+    Ok(items.into_iter().map(|item| format!("\n{item}")).collect())
 }
 
-/// Print detected hardware, software toolchain, terminfo/graphics capabilities, and parallelism config.
-pub fn run_env(env_info: &EnvInfo, cfg: &ParallelConfig, graphics_mode: GraphicsMode) -> Result<()> {
-    let report = env::format_env_report(env_info, cfg);
-    print!("{report}");
-    if !report.ends_with('\n') {
-        println!();
-    }
-
-    let gfx = GraphicsEngine::detect(graphics_mode, false);
-    let caps = gfx.capabilities();
-    println!();
-    println!("Terminal & Graphics Capabilities:");
-    println!("  TERM           : {}", caps.term);
-    if let Some(ti) = &caps.terminfo_name {
-        println!("  Terminfo entry : {ti}");
-    }
-    println!(
-        "  Colors / UTF-8 : {} colors (truecolor: {}), unicode: {}",
-        caps.max_colors, caps.truecolor, caps.supports_unicode
-    );
-    println!(
-        "  Graphics mode  : active={} (detected={}, requested={})",
-        caps.active_mode, caps.detected_mode, graphics_mode
-    );
-    println!("  Cell font size : {}x{} px", caps.font_size.0, caps.font_size.1);
-    if !caps.notes.is_empty() {
-        println!("  Notes          : {}", caps.notes);
-    }
-    Ok(())
+/// `1 step`, `2 steps`.
+pub fn count(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
 
-/// Print metric comparison table (Reproduced vs. Paper Reference) and plain-English explanations.
-pub fn run_compare(
-    dataset: DatasetId,
+/// Print what `autolala-ae` knows about the machine. The exit status is 1 when a run is not
+/// possible.
+pub fn run_env(
     env_info: &EnvInfo,
     cfg: &ParallelConfig,
-    db: &StateDb,
-    ascii: bool,
-) -> Result<()> {
-    let mut metrics = db.load_metrics(dataset, cfg.run_mode).unwrap_or_default();
-    if metrics.is_empty()
-        && let Ok((computed, _)) = datasets::compute_metrics(dataset, cfg.run_mode, env_info, false)
-        && !computed.is_empty()
-    {
-        metrics = computed;
-    }
-    if metrics.is_empty() {
-        metrics = datasets::load_reference_metrics(dataset, env_info);
-        println!(
-            "Note: No reproduced metrics stored yet for `{}` ({}). Showing paper reference targets:",
-            dataset.as_str(),
-            cfg.run_mode
-        );
-        println!();
-    }
+    scope: Scope,
+    graphics_mode: GraphicsMode,
+    state: Result<()>,
+    notes: Vec<String>,
+) -> Result<ExitCode> {
+    let mut out = env::format_env_report(env_info, cfg);
+    let graphics = GraphicsEngine::detect(graphics_mode, false).capabilities().active_mode;
+    let _ = writeln!(out, "\nTerminal\n  {:<19}{}", "Type", env_info.term_name);
+    let _ = writeln!(out, "  {:<19}{graphics}", "Figures");
 
-    println!(
-        "=== {} ({}) — Metric Comparison ===",
-        dataset.display_name(),
-        cfg.run_mode.label()
-    );
-    print_metrics_table(&metrics, ascii);
-    Ok(())
+    let steps = session::plan(scope, &DatasetId::ALL);
+    let checks = [
+        env::check_repository(&env_info.repo_root),
+        env::check_work_dir(env_info),
+        state,
+        env::check_tools(env_info, &DatasetId::ALL),
+    ];
+    let mut problems: Vec<String> =
+        checks.into_iter().filter_map(Result::err).map(|err| format!("{err:#}")).collect();
+    let can_run = problems.is_empty();
+    problems.extend(notes);
+    problems.extend(env::run_warnings(env_info, cfg, &steps));
+    if problems.is_empty() {
+        out.push_str("\nNo problems found. `autolala-ae run` starts the experiments.\n");
+    } else {
+        out.push_str("\nProblems\n");
+        for problem in &problems {
+            for (i, line) in problem.lines().enumerate() {
+                let first = if i == 0 { "- " } else { "  " };
+                let _ = writeln!(out, "{}", wrap(line, first, "  "));
+            }
+        }
+    }
+    print(&out)?;
+    Ok(if can_run { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
-/// Run and print the step-by-step symbolic cache derivation walkthrough.
 pub fn run_demo(
     env_info: &EnvInfo,
     kernel: &str,
-    no_infinite_repeat: bool,
+    infinite_repeat: bool,
     assoc: usize,
     block_size: usize,
-) -> Result<()> {
-    let infinite_repeat = !no_infinite_repeat;
-    println!(
-        "Running symbolic derivation walkthrough: kernel=`{kernel}` infinite_repeat={infinite_repeat} assoc={assoc}-way block_size={block_size}..."
-    );
-    let walkthrough =
-        demo::run_derivation_demo(env_info, kernel, infinite_repeat, assoc, block_size)
-            .with_context(|| format!("derivation demo failed for kernel `{kernel}`"))?;
-    let formatted = demo::format_walkthrough_text(&walkthrough);
-    print!("{formatted}");
-    if !formatted.ends_with('\n') {
-        println!();
+) -> Result<ExitCode> {
+    if io::stderr().is_terminal() {
+        print_error(&format!("Deriving the miss-ratio curve of {kernel} ..."));
     }
-    Ok(())
-}
-
-/// Clear SQLite checkpoints for `all` or a single dataset in the active run mode.
-pub fn run_reset(target: &str, cfg: &ParallelConfig, db: &StateDb) -> Result<()> {
-    let trimmed = target.trim();
-    if trimmed.eq_ignore_ascii_case("all") {
-        for dataset in DatasetId::ALL {
-            let _ = db
-                .reset_dataset(dataset, cfg.run_mode)
-                .with_context(|| format!("failed to reset checkpoints for {}", dataset.as_str()))?;
-        }
-        println!(
-            "Cleared checkpoints for ALL 5 datasets in `{}` mode.",
-            cfg.run_mode
-        );
-    } else {
-        let dataset = DatasetId::from_str(trimmed).map_err(|e| anyhow::anyhow!(e))?;
-        let _ = db
-            .reset_dataset(dataset, cfg.run_mode)
-            .with_context(|| format!("failed to reset checkpoints for {}", dataset.as_str()))?;
-        println!(
-            "Cleared checkpoints for `{}` in `{}` mode.",
-            dataset.as_str(),
-            cfg.run_mode
-        );
-    }
-    Ok(())
-}
-
-/// Execute a dataset pipeline non-interactively with indicatif live progress bars,
-/// live partial metric summaries, and a final metric comparison table.
-pub fn run_dataset_cli(
-    dataset: DatasetId,
-    reset: bool,
-    env_info: &EnvInfo,
-    cfg: &ParallelConfig,
-    db_path: &Path,
-    db: &StateDb,
-    ascii: bool,
-) -> Result<()> {
-    if reset {
-        let _ = db
-            .reset_dataset(dataset, cfg.run_mode)
-            .with_context(|| format!("failed to reset checkpoints for {}", dataset.as_str()))?;
-        println!(
-            "Reset existing SQLite checkpoints for `{}` ({}).",
-            dataset.as_str(),
-            cfg.run_mode
-        );
-    }
-
-    println!(
-        "Running {} [{}] (sim_jobs={}, analyzer_jobs={}, rayon_threads={})",
-        dataset.display_name(),
-        cfg.run_mode.label(),
-        cfg.sim_jobs,
-        cfg.analyzer_jobs,
-        cfg.rayon_threads
-    );
-    println!("Estimated duration: {}", dataset.estimated_duration_hint(cfg.run_mode));
-
-    let (tx, rx) = mpsc::channel::<WorkerEvent>();
     let cancel = CancelHandle::new();
-    let cancel_worker = cancel.clone();
-    let env_clone = env_info.clone();
-    let cfg_clone = cfg.clone();
-    let db_path_clone = db_path.to_path_buf();
-
-    let worker = thread::spawn(move || {
-        datasets::run_dataset(dataset, &env_clone, &cfg_clone, &db_path_clone, tx, cancel_worker)
-    });
-
-    let multi = MultiProgress::new();
-    let bar_chars = if ascii { "#>-" } else { "█▓░" };
-    let tick_chars = if ascii { "|/-\\" } else { "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" };
-
-    let overall_style = ProgressStyle::with_template(
-        "{spinner:.cyan} [{elapsed_precise}] {prefix:.bold} [{bar:30.cyan/blue}] {pos}/{len} ({percent}%) {msg}",
-    )
-    .unwrap_or_else(|_| ProgressStyle::default_bar())
-    .progress_chars(bar_chars)
-    .tick_chars(tick_chars);
-
-    let stage_style = ProgressStyle::with_template(
-        "  {spinner:.green} {prefix:<24.bold} [{bar:24.green/dark_gray}] {pos:>3}/{len:<3} {msg}",
-    )
-    .unwrap_or_else(|_| ProgressStyle::default_bar())
-    .progress_chars(bar_chars)
-    .tick_chars(tick_chars);
-
-    let overall_bar = multi.add(ProgressBar::new(1));
-    overall_bar.set_style(overall_style);
-    overall_bar.set_prefix(dataset.short_name().to_string());
-    overall_bar.set_message("initializing...");
-    overall_bar.enable_steady_tick(Duration::from_millis(120));
-
-    let mut stage_bars: HashMap<String, ProgressBar> = HashMap::new();
-    let mut stage_completed: HashMap<String, usize> = HashMap::new();
-    let mut stage_totals: HashMap<String, usize> = HashMap::new();
-    let mut last_partial_metrics: Vec<MetricComparison> = Vec::new();
-    let mut finished_ok: Option<bool> = None;
-    let mut finished_summary = String::new();
-
-    while let Ok(event) = rx.recv() {
-        match event {
-            WorkerEvent::RunStarted { stages, .. } => {
-                let mut total_all = 0usize;
-                let mut done_all = 0usize;
-                for st in stages {
-                    let len = st.total_items.max(1) as u64;
-                    let pb = multi.add(ProgressBar::new(len));
-                    pb.set_style(stage_style.clone());
-                    pb.set_prefix(truncate_str(&st.label, 24));
-                    pb.set_position(st.completed_items as u64);
-                    pb.set_message(st.status.as_str().to_string());
-                    stage_totals.insert(st.stage_id.clone(), st.total_items);
-                    stage_completed.insert(st.stage_id.clone(), st.completed_items);
-                    total_all += st.total_items;
-                    done_all += st.completed_items;
-                    stage_bars.insert(st.stage_id, pb);
-                }
-                overall_bar.set_length(total_all.max(1) as u64);
-                overall_bar.set_position(done_all as u64);
-                overall_bar.set_message("running stages...");
-            }
-            WorkerEvent::StageStarted {
-                stage_id,
-                total_items,
-                ..
-            } => {
-                let pb = stage_bars.entry(stage_id.clone()).or_insert_with(|| {
-                    let pb = multi.add(ProgressBar::new(total_items.max(1) as u64));
-                    pb.set_style(stage_style.clone());
-                    pb.set_prefix(truncate_str(&stage_id, 24));
-                    pb
-                });
-                pb.set_length(total_items.max(1) as u64);
-                pb.enable_steady_tick(Duration::from_millis(120));
-                pb.set_message("running...");
-                stage_totals.insert(stage_id, total_items);
-                let total_all: usize = stage_totals.values().sum();
-                overall_bar.set_length(total_all.max(1) as u64);
-            }
-            WorkerEvent::ItemStarted {
-                stage_id,
-                item_key,
-                completed,
-                total,
-                ..
-            } => {
-                if let Some(pb) = stage_bars.get(&stage_id) {
-                    pb.set_length(total.max(1) as u64);
-                    pb.set_position(completed as u64);
-                    pb.set_message(format!("active: {item_key}"));
-                }
-                overall_bar.set_message(format!("{stage_id}: {item_key}"));
-            }
-            WorkerEvent::ItemFinished {
-                stage_id,
-                item_key,
-                ok,
-                wall_secs,
-                completed,
-                total,
-                eta_secs,
-                note,
-                ..
-            } => {
-                stage_completed.insert(stage_id.clone(), completed);
-                stage_totals.insert(stage_id.clone(), total);
-                let done_all: usize = stage_completed.values().sum();
-                let total_all: usize = stage_totals.values().sum();
-                overall_bar.set_length(total_all.max(1) as u64);
-                overall_bar.set_position(done_all as u64);
-
-                let eta_str = eta_secs
-                    .map(|e| format!(" | ETA {}", format_duration(e)))
-                    .unwrap_or_default();
-                if let Some(pb) = stage_bars.get(&stage_id) {
-                    pb.set_length(total.max(1) as u64);
-                    pb.set_position(completed as u64);
-                    let tag = if ok { "ok" } else { "FAIL" };
-                    pb.set_message(format!(
-                        "{item_key} ({tag}, {}){eta_str}",
-                        format_duration(wall_secs)
-                    ));
-                }
-                if !ok {
-                    let detail = note.as_deref().unwrap_or("item failed");
-                    let _ = multi.println(format!(
-                        "  [WARN] {stage_id}/{item_key} failed ({:.1}s): {detail}",
-                        wall_secs
-                    ));
-                }
-            }
-            WorkerEvent::StageFinished {
-                stage_id,
-                status,
-                elapsed_secs,
-                ..
-            } => {
-                if let Some(pb) = stage_bars.get(&stage_id) {
-                    if status == StageStatus::Completed || status == StageStatus::Skipped {
-                        let len = pb.length().unwrap_or(1);
-                        pb.set_position(len);
-                    }
-                    pb.finish_with_message(format!(
-                        "{} ({})",
-                        status.as_str(),
-                        format_duration(elapsed_secs)
-                    ));
-                }
-            }
-            WorkerEvent::PartialMetrics {
-                metrics, summary, ..
-            } => {
-                if !summary.is_empty() {
-                    let _ = multi.println(format!("  [PARTIAL] {summary}"));
-                }
-                for m in metrics.iter().take(4) {
-                    let _ = multi.println(format!(
-                        "    - {} ({}): repro={} vs ref={} [{}]",
-                        m.metric_name,
-                        m.scope,
-                        format_metric_value(m.reproduced, &m.unit, ascii),
-                        format_metric_value(m.reference, &m.unit, ascii),
-                        m.verdict.badge()
-                    ));
-                }
-                last_partial_metrics = metrics;
-            }
-            WorkerEvent::PlotUpdated { artifact, .. } => {
-                if let Some(png) = &artifact.reproduced_png {
-                    let _ = multi.println(format!(
-                        "  [PLOT] {} -> {}",
-                        artifact.title,
-                        png.display()
-                    ));
-                }
-            }
-            WorkerEvent::LogLine { level, text, .. } => match level {
-                LogLevel::Warn => {
-                    let _ = multi.println(format!("  [WARN] {text}"));
-                }
-                LogLevel::Error => {
-                    let _ = multi.println(format!("  [ERROR] {text}"));
-                }
-                LogLevel::Info => {
-                    tracing::info!("{text}");
-                }
-            },
-            WorkerEvent::DatasetFinished { ok, summary, .. } => {
-                finished_ok = Some(ok);
-                finished_summary = summary;
-            }
-        }
-    }
-
-    let worker_res = match worker.join() {
-        Ok(res) => res,
-        Err(_) => Err(anyhow::anyhow!("dataset worker thread panicked")),
-    };
-
-    let run_ok = finished_ok.unwrap_or(worker_res.is_ok()) && worker_res.is_ok();
-    if run_ok {
-        let len = overall_bar.length().unwrap_or(1);
-        overall_bar.set_position(len);
-        overall_bar.finish_with_message(if finished_summary.is_empty() {
-            "completed".to_string()
-        } else {
-            finished_summary.clone()
-        });
-    } else {
-        overall_bar.abandon_with_message(if finished_summary.is_empty() {
-            "failed".to_string()
-        } else {
-            finished_summary.clone()
-        });
-    }
-
-    println!();
-    let mut final_metrics = db.load_metrics(dataset, cfg.run_mode).unwrap_or_default();
-    if final_metrics.is_empty()
-        && let Ok((computed, _)) = datasets::compute_metrics(dataset, cfg.run_mode, env_info, !run_ok)
-        && !computed.is_empty()
-    {
-        final_metrics = computed;
-    }
-    if final_metrics.is_empty() {
-        final_metrics = last_partial_metrics;
-    }
-    if final_metrics.is_empty() {
-        final_metrics = datasets::load_reference_metrics(dataset, env_info);
-    }
-
-    println!(
-        "=== Final Metric Summary: {} ({}) ===",
-        dataset.display_name(),
-        cfg.run_mode.label()
+    cancel_on_signals(&cancel)?;
+    let walkthrough = demo::run_derivation_demo_cancellable(
+        env_info, kernel, infinite_repeat, assoc, block_size, &cancel,
     );
-    print_metrics_table(&final_metrics, ascii);
-
-    if let Err(err) = worker_res {
-        bail!("dataset `{}` run failed: {err:#}", dataset.as_str());
+    if cancel.is_canceled() {
+        return Ok(ExitCode::from(EXIT_STOPPED));
     }
-    if finished_ok == Some(false) {
-        bail!(
-            "dataset `{}` finished with errors: {}",
-            dataset.as_str(),
-            finished_summary
-        );
+    let mut text = demo::format_walkthrough_text(&walkthrough?);
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    print(&text)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Exit status after Ctrl+C, as for a program that SIGINT ends.
+pub const EXIT_STOPPED: u8 = 130;
+
+/// Delete the results of `steps`.
+pub fn delete_results(env_info: &EnvInfo, db: &StateDb, steps: &[Step]) -> Result<()> {
+    for step in steps {
+        runner::reset_dataset(env_info, db, step.dataset, step.mode)?;
     }
     Ok(())
 }
 
-/// Print a formatted metric comparison table plus plain-English explanations.
-pub fn print_metrics_table(metrics: &[MetricComparison], ascii: bool) {
-    if metrics.is_empty() {
-        println!("(No metrics available for this dataset yet.)");
-        return;
-    }
+pub const NOTHING_TO_DELETE: &str = "There are no results to delete.\n";
 
-    let sep = if ascii {
-        "------------------------------------------------------------------------------------------------------"
-    } else {
-        "──────────────────────────────────────────────────────────────────────────────────────────────────────"
-    };
-    println!(
-        "{:<28} {:<20} {:>13} {:>13} {:>12}  {:<12}",
-        "Metric", "Scope", "Reproduced", "Paper Ref", "Delta", "Verdict"
-    );
-    println!("{sep}");
-
-    for m in metrics {
-        let repro = format_metric_value(m.reproduced, &m.unit, ascii);
-        let ref_val = format_metric_value(m.reference, &m.unit, ascii);
-        let delta = format_delta(m.delta, &m.unit, ascii);
-        let verdict = if m.is_partial {
-            format!("{}*", m.verdict.badge())
-        } else {
-            m.verdict.badge().to_string()
-        };
-        println!(
-            "{:<28} {:<20} {:>13} {:>13} {:>12}  {:<12}",
-            truncate_str(&m.metric_name, 28),
-            truncate_str(&m.scope, 20),
-            truncate_str(&repro, 13),
-            truncate_str(&ref_val, 13),
-            truncate_str(&delta, 12),
-            verdict
-        );
+pub fn run_reset(env_info: &EnvInfo, db: &StateDb, steps: &[Step], yes: bool) -> Result<()> {
+    let mut found = Vec::new();
+    let mut out = String::new();
+    for &step in steps {
+        let records = db.load_dataset_checkpoints(step.dataset, step.mode)?.len();
+        let dir = dataset_work_dir(env_info, step.mode, step.dataset);
+        if records > 0 || dir.exists() {
+            let _ = writeln!(out, "  {} (progress of {})", dir.display(), count(records, "step"));
+            found.push(step);
+        }
     }
-    println!("{sep}");
-    if metrics.iter().any(|m| m.is_partial) {
-        println!("* Indicates partial data computed before all dataset items finished.");
+    if found.is_empty() {
+        return print(NOTHING_TO_DELETE);
     }
-
-    println!();
-    println!("Metric Explanations:");
-    for (idx, m) in metrics.iter().enumerate() {
-        let tag = match m.verdict {
-            MetricVerdict::Match | MetricVerdict::WithinTolerance => "PASS",
-            MetricVerdict::HostDependent => "HOST",
-            MetricVerdict::HardwareSpecific => "HW",
-            MetricVerdict::Partial => "PARTIAL",
-            MetricVerdict::Mismatch => "DIFF",
-        };
-        println!(
-            "  {}. [{}] {} ({}): {}",
-            idx + 1,
-            tag,
-            m.metric_name,
-            m.scope,
-            m.explanation
-        );
+    print(&format!("This deletes these results and their saved progress:\n{out}"))?;
+    if !yes {
+        if !io::stdin().is_terminal() {
+            bail!("nothing was deleted. Add --yes to delete without a question.");
+        }
+        let answer = ask("Delete? [y/N] ")?;
+        if !matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes") {
+            return print("Nothing was deleted.\n");
+        }
     }
+    delete_results(env_info, db, &found)?;
+    print("Deleted. The next run computes these results again.\n")
 }
 
-#[derive(Debug, Default)]
-pub struct LicenseCliArgs {
-    pub request_hobbyist: bool,
-    pub request_trial: bool,
-    pub resend: bool,
-    pub name: Option<String>,
-    pub email: Option<String>,
-    pub company: Option<String>,
-    pub set: Option<String>,
-    pub clear: bool,
-}
+// ---------------------------------------------------------------------------------------------
+// License
+// ---------------------------------------------------------------------------------------------
 
-/// Interactive menu or scriptable CLI backed directly by `symbolica::LicenseManager`.
+/// `refused` is the message about a configured key that Symbolica did not accept.
 pub fn run_license(
-    args: LicenseCliArgs,
+    args: LicenseArgs,
     env_info: &mut EnvInfo,
     cfg: &mut ParallelConfig,
     db: &StateDb,
+    refused: Option<&str>,
 ) -> Result<()> {
-    use crate::license::{
-        LicenseRequest, LicenseRequestKind, apply_license_key, clear_license_key,
-        submit_license_request,
-    };
-
     if args.clear {
-        let jobs = clear_license_key(env_info, cfg, db)?;
-        println!("Cleared stored Symbolica license key (analyzer_jobs={jobs}).");
-        return Ok(());
+        return clear_key(env_info, cfg, db);
     }
-
     if let Some(key) = args.set {
-        let jobs = apply_license_key(&key, env_info, cfg, db)?;
-        println!(
-            "Saved Symbolica license key in local SQLite settings (analyzer_jobs={jobs})."
-        );
-        return Ok(());
+        let key = if key == "-" {
+            read_key()?
+        } else {
+            print_error(&wrap(
+                "The key is now in the history of your shell. `autolala-ae license --set` without a key asks for it.",
+                "",
+                "",
+            ));
+            key
+        };
+        return save_key(&key, env_info, cfg, db);
     }
-
-    let requested_kind = if args.request_hobbyist {
+    let kind = if args.request_hobbyist {
         Some(LicenseRequestKind::Hobbyist)
     } else if args.request_trial {
         Some(LicenseRequestKind::Trial)
@@ -789,279 +630,237 @@ pub fn run_license(
     } else {
         None
     };
-
-    if let Some(kind) = requested_kind {
-        let req = LicenseRequest {
+    if let Some(kind) = kind {
+        return request_key(&LicenseRequest {
             kind,
             name: args.name.unwrap_or_default(),
             email: args.email.unwrap_or_default(),
             company: args.company.unwrap_or_default(),
-        };
-        match submit_license_request(&req) {
-            Ok(msg) => {
-                println!("{msg}");
-                return Ok(());
-            }
-            Err(err) => bail!("Symbolica API request failed: {err}"),
-        }
+        });
     }
 
-    println!("Symbolica Parallelism License");
-    println!("-----------------------------");
-    println!(
-        "Status: {}",
-        if env_info.symbolica_licensed {
-            format!("ACTIVE (analyzer_jobs={})", cfg.analyzer_jobs)
-        } else {
-            format!(
-                "Offline default (analyzer_jobs=1; licensed unlocks up to {} parallel analyzer jobs)",
-                env_info.physical_cores.clamp(1, 8)
-            )
-        }
-    );
-
-    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-        return Ok(());
+    print(&license_status(env_info, cfg, refused)?)?;
+    if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        license_menu(env_info, cfg, db)?;
     }
-
-    let prompt_line = |label: &str| -> Result<String> {
-        print!("{label}");
-        std::io::Write::flush(&mut std::io::stdout())?;
-        let mut buf = String::new();
-        std::io::stdin().read_line(&mut buf)?;
-        Ok(buf.trim().to_string())
-    };
-
-    println!();
-    println!("  1) Request free Hobbyist license (non-commercial)  [Symbolica API]");
-    println!("  2) Request free 30-day Trial license               [Symbolica API]");
-    println!("  3) Resend existing key to my email                 [Symbolica API]");
-    println!("  4) Enter an existing license key");
-    if env_info.symbolica_licensed {
-        println!("  5) Clear stored license key (restore offline mode)");
-        println!("  6) Keep current settings");
-    } else {
-        println!("  5) Continue offline (analyzer_jobs=1)");
-    }
-
-    let choice = prompt_line("\nSelect option [1-5, default=5]: ")?;
-    match choice.as_str() {
-        "1" | "2" | "3" => {
-            let kind = match choice.as_str() {
-                "1" => LicenseRequestKind::Hobbyist,
-                "2" => LicenseRequestKind::Trial,
-                _ => LicenseRequestKind::Resend,
-            };
-            let name = if kind.needs_name() {
-                prompt_line("Full name: ")?
-            } else {
-                String::new()
-            };
-            let email = prompt_line("Email address: ")?;
-            let company = if kind.needs_company() {
-                prompt_line("Organization / university: ")?
-            } else {
-                String::new()
-            };
-            let confirm = prompt_line(&format!(
-                "Send `{}` request to symbolica.io for `{email}`? [y/N]: ",
-                kind.title()
-            ))?;
-            if !matches!(confirm.to_ascii_lowercase().as_str(), "y" | "yes") {
-                println!("Canceled; no request sent.");
-                return Ok(());
-            }
-            let req = LicenseRequest {
-                kind,
-                name,
-                email,
-                company,
-            };
-            match submit_license_request(&req) {
-                Ok(msg) => {
-                    println!("\n{msg}");
-                    let key = prompt_line(
-                        "Paste the emailed key now to apply (or press Enter to finish later): ",
-                    )?;
-                    if !key.is_empty() {
-                        let jobs = apply_license_key(&key, env_info, cfg, db)?;
-                        println!("Applied Symbolica license key (analyzer_jobs={jobs}).");
-                    }
-                }
-                Err(err) => bail!("Symbolica API request failed: {err}"),
-            }
-        }
-        "4" => {
-            let key = prompt_line("License key (blank to cancel): ")?;
-            if key.is_empty() {
-                println!("Canceled.");
-            } else {
-                let jobs = apply_license_key(&key, env_info, cfg, db)?;
-                println!("Applied Symbolica license key (analyzer_jobs={jobs}).");
-            }
-        }
-        "5" if env_info.symbolica_licensed => {
-            let jobs = clear_license_key(env_info, cfg, db)?;
-            println!("Cleared stored Symbolica license key (analyzer_jobs={jobs}).");
-        }
-        _ => {
-            db.save_setting("symbolica_prompt_seen", "1")?;
-            println!("Continuing with analyzer_jobs={}.", cfg.analyzer_jobs);
-        }
-    }
-
     Ok(())
 }
 
-fn summarize_dataset_status(stages: &[crate::types::StageProgress]) -> &'static str {
-    if stages.is_empty() {
-        return "pending";
-    }
-    if stages.iter().any(|s| s.status == StageStatus::Running) {
-        return "running";
-    }
-    if stages.iter().any(|s| s.status == StageStatus::Failed) {
-        return "failed";
-    }
-    if stages
-        .iter()
-        .all(|s| matches!(s.status, StageStatus::Completed | StageStatus::Skipped))
-    {
-        return "completed";
-    }
-    if stages
-        .iter()
-        .any(|s| s.completed_items > 0 || s.status == StageStatus::Completed)
-    {
-        return "in-progress";
-    }
-    "pending"
+fn license_status(
+    env_info: &EnvInfo,
+    cfg: &ParallelConfig,
+    refused: Option<&str>,
+) -> Result<String> {
+    let steps = session::plan(Scope::Everything, &DatasetId::ALL);
+    let nothing_done = StateDb::open_in_memory()?;
+    let licensed = EnvInfo { symbolica_licensed: true, ..env_info.clone() };
+    let jobs = crate::config::default_parallel_config(&licensed).analyzer_jobs;
+    let time = |analyzer_jobs| -> Result<String> {
+        let cfg = ParallelConfig { analyzer_jobs, ..cfg.clone() };
+        let estimate = Estimator::default().estimate(&steps, env_info, &cfg, &nothing_done)?;
+        Ok(approximate_duration(estimate.total_seconds()))
+    };
+    let mut out = String::from("Symbolica license (optional)\n\n");
+    let text = format!(
+        "You do not need a license: a run without it gives the same results. A license lets {jobs} derivations run at the same time instead of 1. On this machine, a complete run needs about {} without a license and about {} with a license.",
+        time(1)?,
+        time(jobs)?
+    );
+    let _ = writeln!(out, "{}\n", wrap(&text, "", ""));
+    let state = match refused {
+        Some(message) => message.to_string(),
+        None if env_info.symbolica_licensed => {
+            format!("Symbolica accepted your key. {} at the same time.", count(cfg.analyzer_jobs, "derivation"))
+        }
+        None => "You have no license.".to_string(),
+    };
+    let _ = writeln!(out, "{}", wrap(&state, "", ""));
+    Ok(out)
 }
 
-fn render_cli_bar(ratio: f64, width: usize, ascii: bool) -> String {
-    let clamped = ratio.clamp(0.0, 1.0);
-    let filled = (clamped * width as f64).round() as usize;
-    let filled = filled.min(width);
-    let empty = width.saturating_sub(filled);
-    let (fill_ch, empty_ch) = if ascii { ('#', '-') } else { ('█', '░') };
-    let mut s = String::with_capacity(width + 2);
-    s.push('[');
-    for _ in 0..filled {
-        s.push(fill_ch);
+fn license_menu(env_info: &mut EnvInfo, cfg: &mut ParallelConfig, db: &StateDb) -> Result<()> {
+    print(
+        "
+  1  Request a free key for non-commercial use
+  2  Request a free 30-day trial key
+  3  Request your existing key again
+  4  Enter a key
+  5  Delete the saved key
+",
+    )?;
+    loop {
+        let kind = match ask("\nSelect 1 to 5, or press Enter to change nothing: ")?.as_str() {
+            "" => return Ok(()),
+            "1" => LicenseRequestKind::Hobbyist,
+            "2" => LicenseRequestKind::Trial,
+            "3" => LicenseRequestKind::Resend,
+            "4" => return save_key(&read_key()?, env_info, cfg, db),
+            "5" => return clear_key(env_info, cfg, db),
+            _ => continue,
+        };
+        let field = |wanted: bool, question: &str| {
+            if wanted { ask(question) } else { Ok(String::new()) }
+        };
+        let request = LicenseRequest {
+            kind,
+            name: field(kind.needs_name(), "Full name: ")?,
+            email: ask("Email address: ")?,
+            company: field(kind.needs_company(), "Organization: ")?,
+        };
+        let answer = ask("Send this information to symbolica.io? [y/N] ")?;
+        if !matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes") {
+            return print("Nothing was sent.\n");
+        }
+        return request_key(&request);
     }
-    for _ in 0..empty {
-        s.push(empty_ch);
-    }
-    s.push(']');
-    s
 }
 
-fn truncate_str(s: &str, max_chars: usize) -> String {
-    let count = s.chars().count();
-    if count <= max_chars {
-        return s.to_string();
+fn request_key(request: &LicenseRequest) -> Result<()> {
+    license::validate_request(request).map_err(|reason| anyhow!("nothing was sent. {reason}"))?;
+    license::submit_license_request(request)
+        .map_err(|reason| anyhow!("symbolica.io did not accept the request: {reason}"))?;
+    print(&format!(
+        "symbolica.io sends the key to {}. Save it with `autolala-ae license --set`.\n",
+        request.email.trim()
+    ))
+}
+
+fn save_key(
+    key: &str,
+    env_info: &mut EnvInfo,
+    cfg: &mut ParallelConfig,
+    db: &StateDb,
+) -> Result<()> {
+    if key.trim().is_empty() {
+        return print("No key was entered. Nothing changed.\n");
     }
-    if max_chars <= 3 {
-        return s.chars().take(max_chars).collect();
+    let jobs = license::apply_license_key(key, env_info, cfg, db)?;
+    let path = env_info.work_dir.join(STATE_FILE);
+    print(&format!(
+        "Symbolica accepted the key. {} at the same time.\nThe key is in {}.\nDelete the key before you give this file to other persons.\n",
+        count(jobs, "derivation"),
+        path.display()
+    ))
+}
+
+fn clear_key(env_info: &mut EnvInfo, cfg: &mut ParallelConfig, db: &StateDb) -> Result<()> {
+    license::clear_license_key(env_info, cfg, db)?;
+    print("The work directory has no saved key now.\n")?;
+    if license::key_from_environment().is_some() {
+        print("The variable SYMBOLICA_LICENSE still supplies a key.\n")?;
     }
-    let mut out: String = s.chars().take(max_chars - 1).collect();
-    out.push('~');
-    out
+    Ok(())
+}
+
+/// Read a key from standard input. On a terminal, the key does not show.
+fn read_key() -> Result<String> {
+    if !io::stdin().is_terminal() {
+        let mut key = String::new();
+        io::stdin().read_line(&mut key)?;
+        return Ok(key);
+    }
+    print("License key (the input does not show): ")?;
+    enable_raw_mode()?;
+    let key = read_hidden_line();
+    disable_raw_mode()?;
+    print("\n")?;
+    key
+}
+
+fn read_hidden_line() -> Result<String> {
+    let mut line = String::new();
+    loop {
+        let Event::Key(key) = event::read()? else { continue };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        match key.code {
+            KeyCode::Enter => return Ok(line),
+            KeyCode::Esc => return Ok(String::new()),
+            KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::CONTROL) => match c {
+                // A pasted line can end with a line feed, which is Ctrl+J in this mode.
+                'j' => return Ok(line),
+                'c' | 'd' => return Ok(String::new()),
+                _ => {}
+            },
+            KeyCode::Backspace => {
+                line.pop();
+            }
+            KeyCode::Char(c) => line.push(c),
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use clap::CommandFactory;
+    use clap::error::ErrorKind as ClapError;
+
     use super::*;
 
-    #[test]
-    fn cli_defaults_to_tui_and_auto_graphics() {
-        let cli = Cli::try_parse_from(["autolala-ae"]).expect("default parse");
-        assert!(cli.is_tui());
-        assert_eq!(cli.effective_graphics_mode(), GraphicsMode::Auto);
-        assert!(cli.mode.is_none());
+    fn parse(line: &str) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(line.split(' '))
     }
 
     #[test]
-    fn cli_ascii_flag_overrides_graphics() {
-        let cli = Cli::try_parse_from(["autolala-ae", "--graphics", "kitty", "--ascii", "status"])
-            .expect("ascii parse");
-        assert!(!cli.is_tui());
-        assert_eq!(cli.effective_graphics_mode(), GraphicsMode::Ascii);
-        assert!(matches!(cli.command, Some(Command::Status)));
-    }
-
-    #[test]
-    fn cli_parses_all_subcommands() {
-        let run = Cli::try_parse_from([
-            "autolala-ae",
-            "--mode",
-            "full",
-            "--jobs",
-            "8",
-            "--analyzer-jobs",
-            "4",
-            "run",
-            "fa-accuracy",
-            "--reset",
-        ])
-        .expect("run parse");
-        assert_eq!(run.mode, Some(RunMode::Full));
-        assert_eq!(run.jobs, Some(8));
-        assert_eq!(run.analyzer_jobs, Some(4));
-        assert!(matches!(
-            run.command,
-            Some(Command::Run {
-                dataset: DatasetId::FaAccuracy,
-                reset: true
-            })
-        ));
-
-        let demo = Cli::try_parse_from([
-            "autolala-ae",
-            "demo",
-            "gemm",
-            "--no-infinite-repeat",
-            "--assoc",
-            "4",
-            "--block-size",
-            "16",
-        ])
-        .expect("demo parse");
-        match demo.command {
-            Some(Command::Demo {
-                kernel,
-                no_infinite_repeat,
-                assoc,
-                block_size,
-            }) => {
-                assert_eq!(kernel, "gemm");
-                assert!(no_infinite_repeat);
-                assert_eq!(assoc, 4);
-                assert_eq!(block_size, 16);
+    fn help_texts_fit_in_80_columns() {
+        let mut cli = Cli::command();
+        cli.build();
+        for command in std::iter::once(&mut cli.clone()).chain(cli.get_subcommands_mut()) {
+            let help = command.render_long_help().to_string();
+            for line in help.lines() {
+                assert!(line.width() <= OUTPUT_WIDTH, "{}: {line}", command.get_name());
             }
-            other => panic!("unexpected command: {other:?}"),
         }
-
-        let cmp = Cli::try_parse_from(["autolala-ae", "compare", "hwcounters"]).expect("compare");
-        assert!(matches!(
-            cmp.command,
-            Some(Command::Compare {
-                dataset: DatasetId::HwCounters
-            })
-        ));
-
-        let rst = Cli::try_parse_from(["autolala-ae", "reset", "all"]).expect("reset");
-        assert!(matches!(rst.command, Some(Command::Reset { ref target }) if target == "all"));
     }
 
     #[test]
-    fn formatting_helpers_handle_units_and_durations() {
-        assert_eq!(format_duration(12.34), "12.3s");
-        assert_eq!(format_duration(125.0), "2m 05s");
-        assert_eq!(format_metric_value(Some(0.65), "%", false), "0.65%");
-        assert_eq!(format_metric_value(None, "%", true), "--");
-        assert_eq!(format_delta(Some(0.12), "%", true), "+0.12%");
-        assert_eq!(format_delta(Some(-0.05), "%", true), "-0.05%");
+    fn datasets_have_short_names_and_suggestions() {
+        let dataset = |line| match parse(line).unwrap().command {
+            Some(Command::Run { dataset: Selection(datasets), .. }) => datasets,
+            _ => panic!("{line}"),
+        };
+        assert_eq!(dataset("autolala-ae run"), DatasetId::ALL);
+        assert_eq!(dataset("autolala-ae run all"), DatasetId::ALL);
+        assert_eq!(dataset("autolala-ae run assoc"), [DatasetId::Associativity]);
+        assert_eq!(dataset("autolala-ae run HwCounters"), [DatasetId::HwCounters]);
+
+        let error = parse("autolala-ae run cots").unwrap_err();
+        assert_eq!((error.kind(), error.exit_code()), (ClapError::InvalidValue, 2));
+        assert!(error.to_string().contains("'cost'"));
+    }
+
+    #[test]
+    fn global_options_work_before_and_after_the_command() {
+        for line in ["autolala-ae --mode quick run", "autolala-ae run --mode QUICK"] {
+            assert_eq!(parse(line).unwrap().scope(), Scope::Quick, "{line}");
+        }
+        assert_eq!(parse("autolala-ae run").unwrap().scope(), Scope::Everything);
+    }
+
+    #[test]
+    fn a_license_command_has_one_action() {
+        assert!(parse("autolala-ae license --set --clear").is_err());
+        assert!(parse("autolala-ae license --request-hobbyist --name x").is_err());
+        assert!(parse("autolala-ae license --email a@b.c").is_err());
+        match parse("autolala-ae license --set").unwrap().command {
+            Some(Command::License(args)) => assert_eq!(args.set.as_deref(), Some("-")),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn long_texts_wrap_and_long_words_stay_whole() {
+        let text = wrap(&"word ".repeat(40), "Note: ", "  ");
+        assert!(text.lines().all(|line| line.width() <= OUTPUT_WIDTH));
+        assert!(text.lines().skip(1).all(|line| line.starts_with("  word")));
+        let path = "/x".repeat(60);
+        assert!(wrap(&format!("in {path}"), "", "").lines().any(|line| line == path));
+    }
+
+    #[test]
+    fn program_output_becomes_plain_text() {
+        assert_eq!(plain("\u{1b}[1;31merror\u{1b}[0m:\tbad\r\n"), "error: bad  ");
     }
 }
-

@@ -1,8 +1,26 @@
-use anyhow::{Result, bail};
+//! The optional Symbolica license. It only lets several derivations run at the same time.
+//!
+//! A key counts as active only after Symbolica accepted it in this process tree: with a key that
+//! Symbolica refuses, parallel derivations stop each other.
 
+use std::env;
+use std::fs::{self, Permissions};
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Command, ExitCode, Stdio};
+
+use anyhow::{Context, Result, bail};
+
+use crate::cli::STATE_FILE;
 use crate::config;
 use crate::db::StateDb;
 use crate::types::{EnvInfo, ParallelConfig};
+
+const KEY_VARIABLE: &str = "SYMBOLICA_LICENSE";
+const KEY_SETTING: &str = "symbolica_license";
+/// Hidden subcommand of `autolala-ae` that runs [`check_in_this_process`].
+pub const CHECK_COMMAND: &str = "check-license";
 
 /// Which Symbolica Rust `LicenseManager` API flow to execute after explicit user approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,43 +110,127 @@ pub fn submit_license_request(req: &LicenseRequest) -> Result<String, String> {
     }
 }
 
-/// Persist a user-provided `SYMBOLICA_LICENSE` key in local SQLite settings and enable parallel
-/// `analyzer_jobs` automatically.
+/// The key in `SYMBOLICA_LICENSE`, if it is set.
+pub fn key_from_environment() -> Option<String> {
+    env::var(KEY_VARIABLE).ok().filter(|key| !key.trim().is_empty())
+}
+
+fn saved_key(db: &StateDb) -> Option<String> {
+    db.load_setting(KEY_SETTING).ok().flatten().filter(|key| !key.trim().is_empty())
+}
+
+/// The key that a run uses. The variable comes before the saved key. The caller must not use the
+/// key when [`EnvInfo::symbolica_licensed`] is not set.
+pub fn configured_key(db: &StateDb) -> Option<String> {
+    key_from_environment().or_else(|| saved_key(db))
+}
+
+/// Check the configured key and set [`EnvInfo::symbolica_licensed`]. The message says why a key
+/// is not used.
+pub fn activate(env_info: &mut EnvInfo, db: &StateDb) -> Option<String> {
+    let result = check_key(&configured_key(db)?);
+    env_info.symbolica_licensed = result.is_ok();
+    result.err().map(|reason| {
+        format!(
+            "Symbolica did not accept the license key: {reason} The run continues without a license. To delete a saved key, use `autolala-ae license --clear`."
+        )
+    })
+}
+
+/// Ask Symbolica in a child process, because Symbolica accepts only one key for each process and
+/// can end the process. The child gets the key in its environment, which other users cannot read.
+fn check_key(key: &str) -> Result<(), String> {
+    let output = env::current_exe()
+        .and_then(|program| {
+            Command::new(program)
+                .arg(CHECK_COMMAND)
+                .env(KEY_VARIABLE, key.trim())
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+        })
+        .map_err(|err| format!("the check did not start ({err})."))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let reason = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Err(if reason.is_empty() { "the check failed.".to_string() } else { reason })
+}
+
+/// Body of [`CHECK_COMMAND`]: print the reason when Symbolica refuses the key in
+/// `SYMBOLICA_LICENSE`.
+pub fn check_in_this_process() -> ExitCode {
+    let Some(key) = key_from_environment() else {
+        println!("no key.");
+        return ExitCode::FAILURE;
+    };
+    match symbolica::LicenseManager::set_license_key(&key) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(reason) => {
+            println!("{}.", clean_symbolica_error(&reason).trim_end_matches('.'));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Save `key` when Symbolica accepts it, and return how many derivations can now run at the same
+/// time.
 pub fn apply_license_key(
     key: &str,
     env_info: &mut EnvInfo,
     cfg: &mut ParallelConfig,
     db: &StateDb,
 ) -> Result<usize> {
-    let trimmed = key.trim();
-    if trimmed.is_empty() {
-        bail!("license key cannot be empty");
+    let key = key.trim();
+    if key.is_empty() {
+        bail!("the license key is empty");
     }
-    db.save_setting("symbolica_license", trimmed)?;
-    db.save_setting("symbolica_prompt_seen", "1")?;
+    if let Err(reason) = check_key(key) {
+        bail!("Symbolica did not accept the key: {reason} The key is not saved.");
+    }
+    restrict_access(&env_info.work_dir)?;
+    db.save_setting(KEY_SETTING, key)?;
     env_info.symbolica_licensed = true;
-    let recommended = config::default_parallel_config(env_info).analyzer_jobs;
-    cfg.analyzer_jobs = recommended;
-    db.save_parallel_config(cfg)?;
-    Ok(recommended)
+    set_analyzer_jobs(env_info, cfg, db)?;
+    Ok(cfg.analyzer_jobs)
 }
 
-/// Clear a locally stored `SYMBOLICA_LICENSE` key from SQLite and restore safe offline defaults
-/// unless `SYMBOLICA_LICENSE` is exported in the process environment.
+/// Delete the saved key. A key in `SYMBOLICA_LICENSE` stays active.
 pub fn clear_license_key(
     env_info: &mut EnvInfo,
     cfg: &mut ParallelConfig,
     db: &StateDb,
 ) -> Result<usize> {
-    db.save_setting("symbolica_license", "")?;
-    db.save_setting("symbolica_prompt_seen", "1")?;
-    env_info.symbolica_licensed =
-        std::env::var("SYMBOLICA_LICENSE").is_ok_and(|v| !v.trim().is_empty());
-    if !env_info.symbolica_licensed {
-        cfg.analyzer_jobs = 1;
-        db.save_parallel_config(cfg)?;
-    }
+    db.save_setting(KEY_SETTING, "")?;
+    env_info.symbolica_licensed &= key_from_environment().is_some();
+    set_analyzer_jobs(env_info, cfg, db)?;
     Ok(cfg.analyzer_jobs)
+}
+
+/// Follow a license change in the current and in the saved settings, and keep all other values.
+fn set_analyzer_jobs(env_info: &EnvInfo, cfg: &mut ParallelConfig, db: &StateDb) -> Result<()> {
+    cfg.analyzer_jobs = config::default_parallel_config(env_info).analyzer_jobs;
+    if let Some(mut saved) = db.load_parallel_config()? {
+        saved.analyzer_jobs = cfg.analyzer_jobs;
+        db.save_parallel_config(&saved)?;
+    }
+    Ok(())
+}
+
+/// Only the owner may read the database when it holds a key.
+fn restrict_access(work_dir: &Path) -> Result<()> {
+    for suffix in ["", "-wal", "-shm"] {
+        let path = work_dir.join(format!("{STATE_FILE}{suffix}"));
+        match fs::set_permissions(&path, Permissions::from_mode(0o600)) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                return Err(err).with_context(|| {
+                    format!("cannot protect {}, so the key is not saved", path.display())
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn clean_symbolica_error(raw: &str) -> String {
@@ -151,8 +253,9 @@ fn clean_symbolica_error(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::MetadataExt;
+
     use super::*;
-    use crate::env;
 
     #[test]
     fn validates_request_fields_locally_without_network() {
@@ -198,28 +301,32 @@ mod tests {
     }
 
     #[test]
-    fn apply_and_clear_license_updates_sqlite_and_parallelism() {
-        let db = StateDb::open_in_memory().expect("in-memory sqlite");
-        let mut env_info = env::detect_environment(None, None);
-        env_info.physical_cores = 8;
-        env_info.logical_cores = 16;
-        env_info.symbolica_licensed = false;
+    fn a_database_with_a_key_is_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(&dir.path().join(STATE_FILE)).unwrap();
+        restrict_access(dir.path()).unwrap();
+        db.save_setting(KEY_SETTING, "a key").unwrap();
+        for entry in fs::read_dir(dir.path()).unwrap() {
+            let entry = entry.unwrap();
+            assert_eq!(entry.metadata().unwrap().mode() & 0o777, 0o600, "{:?}", entry.path());
+        }
+    }
+
+    #[test]
+    fn clearing_a_key_keeps_the_other_saved_settings() {
+        let db = StateDb::open_in_memory().unwrap();
+        let mut env_info = EnvInfo { symbolica_licensed: true, ..EnvInfo::for_tests() };
         let mut cfg = config::default_parallel_config(&env_info);
-        assert_eq!(cfg.analyzer_jobs, 1);
+        let saved = ParallelConfig { sim_jobs: 5, ..cfg.clone() };
+        db.save_parallel_config(&saved).unwrap();
+        db.save_setting(KEY_SETTING, "a key").unwrap();
 
-        let jobs = apply_license_key("test-key-123", &mut env_info, &mut cfg, &db)
-            .expect("apply key");
-        assert!(jobs >= 1);
-        assert!(env_info.symbolica_licensed);
-        assert_eq!(
-            db.load_setting("symbolica_license").expect("load"),
-            Some("test-key-123".to_string())
-        );
-
-        let jobs_after = clear_license_key(&mut env_info, &mut cfg, &db).expect("clear key");
-        if std::env::var("SYMBOLICA_LICENSE").is_err() {
-            assert_eq!(jobs_after, 1);
-            assert!(!env_info.symbolica_licensed);
+        clear_license_key(&mut env_info, &mut cfg, &db).unwrap();
+        assert_eq!(saved_key(&db), None);
+        let saved = db.load_parallel_config().unwrap().unwrap();
+        assert_eq!(saved.sim_jobs, 5);
+        if key_from_environment().is_none() {
+            assert_eq!(saved.analyzer_jobs, 1);
         }
     }
 }

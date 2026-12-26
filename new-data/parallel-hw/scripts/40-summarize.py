@@ -10,7 +10,7 @@
   shared_ri_ks     KS distance, model vs measured sequential RI of shared data
   private_ri_ks    KS distance, model vs measured same-thread RI of private data
 """
-import csv, json, math, statistics as st
+import csv, math, statistics as st, sys
 from collections import defaultdict
 from config import *
 
@@ -51,7 +51,8 @@ def ks(model_entries, buckets):
         s[b] += c
     mt, stt = sum(m.values()), sum(s.values())
     if mt <= 0 or stt <= 0:
-        return float("nan")
+        # Two empty distributions agree. One empty distribution agrees with nothing.
+        return float(mt > 0 or stt > 0)
     cm = cs = worst = 0.0
     for b in sorted(set(m) | set(s)):
         cm += m[b] / mt
@@ -69,10 +70,10 @@ def meta_field(text, key):
 
 
 def evaluate(kernel, threads):
-    mf, hf = model_file(kernel, threads), replay_file(kernel, threads)
-    if not (mf.exists() and hf.exists()):
+    curves = load_curves(kernel, threads)
+    if curves is None:
         return None
-    M, H = json.loads(mf.read_text()), json.loads(hf.read_text())
+    M, H = curves
     cur = H["miss_ratio_curves"]
     sizes, exact, from_ri = cur["cache_sizes"], cur["exact"], cur["from_reuse_interval"]
     c = M["miss_ratio_curve"]
@@ -98,8 +99,8 @@ def evaluate(kernel, threads):
         "model_vs_ri_pp": mae(model, from_ri), "ri_vs_hw_pp": mae(from_ri, exact),
         "class_pp": class_pp, "shared_fraction_hw": shared, "shared_fraction_model": P.get("shared_portion", float("nan")),
         "degree_hw": (H.get("sharing_degree") or {}).get("mean", float("nan")), "degree_model": P.get("mean_sharing_degree", float("nan")),
-        "shared_ri_ks": ks(sm, shared_seq) if sm and shared_seq else 0.0,
-        "private_ri_ks": ks(pm, private_hw) if pm and private_hw else 0.0,
+        "shared_ri_ks": ks(sm, shared_seq),
+        "private_ri_ks": ks(pm, private_hw),
         "analysis_seconds": M["elapsed_seconds"], "trace_ticks": ticks,
         "replay_seconds": H.get("replay_wall_seconds", float("nan")),
     }
@@ -116,6 +117,8 @@ def write_csv(path, rows):
 
 def main():
     rows = [r for k in KERNEL_NAMES for t in THREADS if (r := evaluate(k, t))]
+    if not rows:
+        sys.exit(f"{RAW} has no configuration with a model and a replay")
     write_csv(TABLES / "by-kernel-threads.csv", rows)
     by_t = []
     for t in THREADS:

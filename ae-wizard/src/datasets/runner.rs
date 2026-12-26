@@ -1,35 +1,53 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc::Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc::Sender};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::Utc;
 use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::cancel::{CancelHandle, CanceledError, is_canceled_error};
+use crate::cancel::{
+    CancelHandle, CanceledError, check_success, is_canceled_error, useful_messages,
+};
 
 use crate::datasets::catalog::{
-    ASSOC_CONV_MAX_POINTS, BLOCK_BYTES, ELEMENTS_PER_BLOCK, LL_ASSOC, LL_BYTES, MAX_CACHE_BYTES,
-    ROW_ALIGN, assocs_for, cachegrind_sizes, cost_mrc_repeats, dataset_work_dir, dinero_sizes,
-    kernel_mlir_path, kernels_for, parallel_kernel_mlir_path, parallel_threads_for, set_counts_for,
-    stages_for,
+    ADDITIONAL_SUITE, ASSOC_CONV_MAX_POINTS, BLOCK_BYTES, ELEMENTS_PER_BLOCK, LL_ASSOC, LL_BYTES,
+    MAX_CACHE_BYTES, ROW_ALIGN, additional_kernels_for, assocs_for, cachegrind_sizes,
+    cost_gemm_sizes, cost_jacobi_sizes, cost_mrc_repeats, dataset_work_dir, default_plots_for,
+    dinero_sizes, kernel_mlir_path, kernels_for, parallel_kernel_mlir_path, parallel_kernels_for,
+    parallel_threads_for, set_counts_for, stage_workers, stages_for,
 };
-use crate::datasets::metrics::{compute_metrics, smith_assoc_miss_ratio};
-use crate::db::{StateDb, sha256_file};
+use crate::datasets::cpus::{allowed_cpus, place_threads};
+use crate::datasets::curve::MrcModel;
+use crate::db::{RunLock, StateDb, sha256_file};
+use crate::env::parse_cpu_list;
+use crate::license;
+use crate::reference::{GB10_COUNTERS_CSV, expected_item_seconds, parse_rows};
 use crate::types::{
-    CheckpointRecord, DatasetId, EnvInfo, LogLevel, ParallelConfig, PlotArtifact, RunMode,
+    CheckpointRecord, DatasetId, EnvInfo, LogLevel, ParallelConfig, RunMode,
     StageProgress, StageSpec, StageStatus, WorkerEvent,
 };
 
 const MAX_SHA256_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB cap so huge binaries/traces aren't hashed
 
+/// The last stage of each dataset. It makes the tables, and the figures from the tables.
+const SUMMARY_STAGE: &str = "summarize_plot";
+
+/// Delete the checkpoints and all output files of `dataset` in `mode`.
+pub fn reset_dataset(env: &EnvInfo, db: &StateDb, dataset: DatasetId, mode: RunMode) -> Result<()> {
+    let _lock = RunLock::acquire(&env.work_dir)?;
+    db.reset_dataset(dataset, mode)?;
+    remove_dir(&dataset_work_dir(env, mode, dataset))
+}
+
 /// Run a complete dataset pipeline (Quick or Full) with per-item SQLite checkpointing,
-/// bounded worker pools, cancellation checks, live ETA, and live partial metrics.
+/// bounded worker pools, cancellation checks, and live ETA.
 pub fn run_dataset(
     dataset: DatasetId,
     env: &EnvInfo,
@@ -39,9 +57,13 @@ pub fn run_dataset(
     cancel: CancelHandle,
 ) -> Result<()> {
     let mode = cfg.run_mode;
+    let _lock = RunLock::acquire(&env.work_dir)?;
     let db = StateDb::open(db_path)
         .with_context(|| format!("failed to open state DB at {}", db_path.display()))?;
-    let _ = db.recover_interrupted_items();
+    db.recover_interrupted_items()?;
+    if !missing_figures(dataset, mode, env).is_empty() {
+        db.reset_stage(dataset, mode, SUMMARY_STAGE)?;
+    }
     let run_id = db.start_run(dataset, mode, env, cfg)?;
 
     let work_dir = dataset_work_dir(env, mode, dataset);
@@ -56,15 +78,9 @@ pub fn run_dataset(
         stages: initial_stages,
     });
 
-    let symbolica_license = std::env::var("SYMBOLICA_LICENSE")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| {
-            db.load_setting("symbolica_license")
-                .ok()
-                .flatten()
-                .filter(|v| !v.trim().is_empty())
-        });
+    // A key that Symbolica refuses must not start several derivations at the same time.
+    let symbolica_license =
+        env.symbolica_licensed.then(|| license::configured_key(&db)).flatten();
 
     let ctx = RunContext {
         dataset,
@@ -75,7 +91,8 @@ pub fn run_dataset(
         db: Mutex::new(db),
         tx: Mutex::new(tx),
         cancel,
-        build_locks: Mutex::new(HashMap::new()),
+        finished: Mutex::default(),
+        symbolica: Mutex::default(),
         symbolica_license,
     };
 
@@ -97,31 +114,8 @@ pub fn run_dataset(
         DatasetId::HwCounters => run_hw_counters(&ctx, &specs),
     };
 
-    // Always compute & persist final (or partial on failure/cancel) metrics
     let canceled = ctx.is_canceled();
     let run_ok = outcome.is_ok() && !canceled;
-    let final_is_partial = !run_ok;
-    if !canceled
-        && let Ok((metrics, curves)) = compute_metrics(dataset, mode, env, final_is_partial)
-        && !metrics.is_empty()
-    {
-        if let Ok(db_guard) = ctx.db.lock() {
-            let _ = db_guard.save_metrics(dataset, mode, &metrics);
-        }
-        let summary = format!(
-            "{} metrics updated ({})",
-            dataset.short_name(),
-            if final_is_partial { "partial" } else { "final" }
-        );
-        ctx.emit(WorkerEvent::PartialMetrics {
-            dataset,
-            metrics,
-            partial_curves: curves,
-            summary,
-        });
-    }
-
-    // Refresh plot artifacts and persist them (skip unnecessary work on cancel)
     if !canceled {
         ctx.sync_plots();
     }
@@ -135,14 +129,12 @@ pub fn run_dataset(
         (Err(err), false) => (StageStatus::Failed, format!("{err:#}")),
     };
 
-    if let Ok(db_guard) = ctx.db.lock() {
-        let _ = db_guard.finish_run(run_id, final_status, Some(&summary));
-    }
+    let saved = ctx.checkpoints(|db| db.finish_run(run_id, final_status, Some(&summary)));
 
     ctx.emit(WorkerEvent::DatasetFinished {
         dataset,
         ok: run_ok,
-        summary: summary.clone(),
+        summary,
     });
 
     if canceled {
@@ -150,7 +142,7 @@ pub fn run_dataset(
         // error banner in callers.
         return Ok(());
     }
-    outcome.map(|_| ())
+    outcome.and(saved)
 }
 
 struct RunContext<'a> {
@@ -162,7 +154,10 @@ struct RunContext<'a> {
     db: Mutex<StateDb>,
     tx: Mutex<Sender<WorkerEvent>>,
     cancel: CancelHandle,
-    build_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Work that [`RunContext::once`] did in this run.
+    finished: Mutex<HashMap<String, Arc<Mutex<bool>>>>,
+    /// Held while a program that uses Symbolica runs without a license.
+    symbolica: Mutex<()>,
     symbolica_license: Option<String>,
 }
 
@@ -173,6 +168,26 @@ impl<'a> RunContext<'a> {
             cmd.env("SYMBOLICA_LICENSE", key);
         }
     }
+
+    /// Run a program that uses Symbolica, and return its wall time. Without a license, Symbolica
+    /// allows one process per machine, so the programs wait for each other.
+    fn run_symbolica(&self, cmd: &mut Command, label: &str) -> Result<f64> {
+        self.apply_symbolica_env(cmd);
+        let _guard = self.symbolica_license.is_none().then(|| lock(&self.symbolica));
+        let start = Instant::now();
+        self.run_checked(cmd, label)?;
+        Ok(start.elapsed().as_secs_f64())
+    }
+}
+
+/// How the analyzer counts the reuse windows. `--approximation-method=scale` depends on how a set
+/// is split, so the two paths can give slightly different curves.
+#[derive(Debug, Clone, Copy)]
+enum DerivationPath {
+    /// The path behind the accuracy results of the paper.
+    Serial,
+    /// All hardware threads, for derivation times.
+    Parallel,
 }
 
 struct ItemOutput {
@@ -199,13 +214,53 @@ impl ItemOutput {
     }
 }
 
+/// One stage while its items run.
+struct StageRun<'a> {
+    spec: &'a StageSpec,
+    workers: usize,
+    counts: Mutex<StageCounts>,
+}
+
+#[derive(Default)]
+struct StageCounts {
+    completed: usize,
+    failed: usize,
+    /// Items that did not come from a checkpoint, and their total time.
+    executed: usize,
+    seconds: f64,
+    first_error: Option<String>,
+}
+
 impl<'a> RunContext<'a> {
     fn is_canceled(&self) -> bool {
         self.cancel.is_canceled()
     }
 
     fn run_checked(&self, cmd: &mut Command, label: &str) -> Result<String> {
+        // The home directory can be read-only, and its Matplotlib settings change the figures.
+        cmd.env("MPLCONFIGDIR", self.env.work_dir.join("matplotlib"));
         self.cancel.run_checked(cmd, label)
+    }
+
+    /// Read or change the checkpoints. A run that cannot save its progress must stop.
+    fn checkpoints<T>(&self, access: impl FnOnce(&StateDb) -> Result<T>) -> Result<T> {
+        access(&lock(&self.db)).with_context(|| {
+            format!(
+                "cannot save the progress in {}. Check the free disk space, and run the same command again",
+                self.env.work_dir.display()
+            )
+        })
+    }
+
+    /// Do `work` for `key` one time in this run. Other callers wait until it is done.
+    fn once(&self, key: &str, work: impl FnOnce() -> Result<()>) -> Result<()> {
+        let done = Arc::clone(lock(&self.finished).entry(key.to_string()).or_default());
+        let mut done = lock(&done);
+        if !*done {
+            work()?;
+            *done = true;
+        }
+        Ok(())
     }
 
     fn emit(&self, ev: WorkerEvent) {
@@ -222,38 +277,8 @@ impl<'a> RunContext<'a> {
         });
     }
 
-    fn build_lock(&self, key: &str) -> Arc<Mutex<()>> {
-        if let Ok(mut map) = self.build_locks.lock() {
-            return Arc::clone(
-                map.entry(key.to_string())
-                    .or_insert_with(|| Arc::new(Mutex::new(()))),
-            );
-        }
-        Arc::new(Mutex::new(()))
-    }
-
-    fn emit_live_partial(&self, label: &str) {
-        if let Ok((metrics, curves)) = compute_metrics(self.dataset, self.mode, self.env, true)
-            && !metrics.is_empty()
-        {
-            if let Ok(db_guard) = self.db.lock() {
-                let _ = db_guard.save_metrics(self.dataset, self.mode, &metrics);
-            }
-            self.emit(WorkerEvent::PartialMetrics {
-                dataset: self.dataset,
-                metrics,
-                partial_curves: curves,
-                summary: label.to_string(),
-            });
-        }
-    }
-
     fn sync_plots(&self) {
-        let plots = crate::datasets::catalog::default_plots_for(self.dataset, self.mode, self.env);
-        for plot in plots {
-            if let Ok(db_guard) = self.db.lock() {
-                let _ = db_guard.save_plot_artifact(&plot);
-            }
+        for plot in default_plots_for(self.dataset, self.mode, self.env) {
             if plot.reproduced_png.is_some() || plot.reproduced_pdf.is_some() {
                 self.emit(WorkerEvent::PlotUpdated {
                     dataset: self.dataset,
@@ -288,91 +313,164 @@ impl<'a> RunContext<'a> {
         PathBuf::from(names.first().copied().unwrap_or(""))
     }
 
-    fn ensure_fa_prediction(&self, suite: &str, kernel: &str) -> Result<PathBuf> {
-        let existing = self.fa_prediction_path(suite, kernel);
-        if existing.exists() {
-            return Ok(existing);
+    /// Derive the miss-ratio curve of `input` into `out` and return the wall time.
+    fn derive(
+        &self,
+        input: &Path,
+        out: &Path,
+        path: DerivationPath,
+        lower_bounds: &[u64],
+        label: &str,
+    ) -> Result<f64> {
+        let tmp = out.with_extension("json.tmp");
+        let mut cmd = Command::new(self.tool(&["analyzer"], Some("analyzer")));
+        if let DerivationPath::Serial = path {
+            cmd.env("ANALYZER_SERIAL_RELATION", "1");
         }
-        let lock_key = if self.symbolica_license.is_some() {
-            format!("fa-pred:{suite}/{kernel}")
-        } else {
-            // Serialize unlicensed Symbolica analyzer calls across worker threads.
-            "fa-pred:symbolica-serial".to_string()
-        };
-        let lock = self.build_lock(&lock_key);
-        let _guard = lock
-            .lock()
-            .map_err(|_| anyhow!("FA prediction lock poisoned"))?;
-        let existing = self.fa_prediction_path(suite, kernel);
-        if existing.exists() {
-            return Ok(existing);
-        }
-        let target_dir = self
-            .env
-            .work_dir
-            .join(self.mode.as_str())
-            .join(DatasetId::FaAccuracy.as_str())
-            .join("predictions")
-            .join(suite);
-        fs::create_dir_all(&target_dir)?;
-        let out = target_dir.join(format!("{kernel}.json"));
-        let tmp = target_dir.join(format!("{kernel}.json.tmp"));
-        let analyzer = self.tool(&["analyzer"], Some("analyzer"));
-        let input = kernel_mlir_path(&self.env.repo_root, suite, kernel);
-        let mut cmd = Command::new(&analyzer);
-        self.apply_symbolica_env(&mut cmd);
-        cmd.args(["-i"])
-            .arg(&input)
+        cmd.arg("-i")
+            .arg(input)
             .args(["--json", "-o"])
             .arg(&tmp)
-            .args([
-                "barvinok",
-                &format!("--block-size={ELEMENTS_PER_BLOCK}"),
-                "--barvinok-arg=--approximation-method=scale",
-                "--infinite-repeat",
-            ]);
-        self.run_checked(&mut cmd, &format!("auto-derive FA prediction {suite}/{kernel}"))?;
-        fs::rename(&tmp, &out)?;
+            .args(["barvinok", &format!("--block-size={ELEMENTS_PER_BLOCK}")])
+            .args(lower_bounds.iter().map(|b| format!("--symbol-lowerbound={b}")))
+            .args(["--barvinok-arg=--approximation-method=scale", "--infinite-repeat"]);
+        let seconds = self.run_symbolica(&mut cmd, label)?;
+        fs::rename(&tmp, out).with_context(|| format!("failed to write {}", out.display()))?;
+        Ok(seconds)
+    }
+
+    /// Derive the fully associative curve of a kernel, and write the time next to it.
+    fn derive_fa_prediction(&self, suite: &str, kernel: &str) -> Result<PathBuf> {
+        let out = self.fa_prediction_path(suite, kernel);
+        fs::create_dir_all(self.fa_predictions_root().join(suite))?;
+        let input = kernel_mlir_path(&self.env.repo_root, suite, kernel);
+        let label = format!("analyzer {suite}/{kernel}");
+        let seconds = self.derive(&input, &out, DerivationPath::Serial, &[], &label)?;
+        atomic_write_string(
+            &out.with_extension("timing"),
+            &format!("{suite},{kernel},{seconds:.3},0\n"),
+        )?;
         Ok(out)
     }
 
+    /// The fully associative curve that `fa-accuracy` derives. A dataset that needs it before
+    /// `fa-accuracy` has run derives it here, and `fa-accuracy` then uses the same checkpoint.
+    fn ensure_fa_prediction(&self, suite: &str, kernel: &str) -> Result<PathBuf> {
+        let (dataset, mode, stage) = (DatasetId::FaAccuracy, self.mode, "predict");
+        let item = format!("{suite}/{kernel}");
+        self.once(&format!("{stage} {item}"), || {
+            if self.checkpoints(|db| db.is_item_completed(dataset, mode, stage, &item))? {
+                return Ok(());
+            }
+            // `hw-counters` also needs curves of kernels that are not part of `fa-accuracy`.
+            if kernels_for(dataset, mode).iter().any(|(s, k)| s == suite && k == kernel) {
+                self.checkpoints(|db| db.reset_stage(dataset, mode, SUMMARY_STAGE))?;
+            }
+            let start = Instant::now();
+            let out = self.derive_fa_prediction(suite, kernel)?;
+            let record = CheckpointRecord {
+                dataset,
+                wall_seconds: Some(start.elapsed().as_secs_f64()),
+                exit_code: Some(0),
+                ..self.record(stage, &item, StageStatus::Completed, Some(&out))
+            };
+            self.checkpoints(|db| db.mark_item_finished(&record))
+        })?;
+        Ok(self.fa_prediction_path(suite, kernel))
+    }
+
+    /// Collect the derivation times of the fully associative curves in one table.
+    fn assemble_fa_timing(&self) -> Result<PathBuf> {
+        let dest = self.fa_predictions_root().join("timing.csv");
+        let parts = kernels_for(DatasetId::FaAccuracy, self.mode)
+            .into_iter()
+            .map(|(suite, kernel)| {
+                self.fa_prediction_path(&suite, &kernel).with_extension("timing")
+            });
+        join_rows(&dest, "suite,kernel,wall_seconds,exit_code", parts)?;
+        Ok(dest)
+    }
+
     fn fa_predictions_root(&self) -> PathBuf {
-        let repro = self
-            .env
-            .work_dir
-            .join(self.mode.as_str())
-            .join(DatasetId::FaAccuracy.as_str())
-            .join("predictions");
-        if repro.exists() {
-            repro
-        } else {
-            self.env.repo_root.join("new-data").join("predictions")
-        }
+        dataset_work_dir(self.env, self.mode, DatasetId::FaAccuracy).join("predictions")
     }
 
     fn fa_prediction_path(&self, suite: &str, kernel: &str) -> PathBuf {
-        let repro = self
-            .env
-            .work_dir
-            .join(self.mode.as_str())
-            .join(DatasetId::FaAccuracy.as_str())
-            .join("predictions")
+        self.fa_predictions_root()
             .join(suite)
-            .join(format!("{kernel}.json"));
-        if repro.exists() {
-            repro
-        } else {
-            self.env
-                .repo_root
-                .join("new-data")
-                .join("predictions")
-                .join(suite)
-                .join(format!("{kernel}.json"))
-        }
+            .join(format!("{kernel}.json"))
     }
 
-    /// Execute a stage's items across a bounded worker pool with SQLite checkpoint recovery,
-    /// cancellation support, live ETA calculation, and optional post-item callback.
+    /// Compile the program that writes the access trace of `input` to its standard output. The
+    /// program appears at `exe` only when it is complete.
+    fn build_trace_program(&self, input: &Path, exe: &Path, options: &[&str]) -> Result<()> {
+        let mut cmd = self.simulator(input, MAX_CACHE_BYTES);
+        cmd.args(options);
+        self.compile_program(cmd, "--emit-trace-program", exe)
+    }
+
+    /// Let the simulator `cmd` compile the program of the option `emit` to `exe`.
+    fn compile_program(&self, mut cmd: Command, emit: &str, exe: &Path) -> Result<()> {
+        let partial = exe.with_extension("partial");
+        cmd.arg(emit)
+            .arg(&partial)
+            .arg("--dump-program")
+            .arg(exe.with_extension("cxx"));
+        let built = self
+            .run_checked(&mut cmd, &format!("compile {}", trace_label(exe)))
+            .and_then(|_| fs::rename(&partial, exe).context("failed to rename the trace program"));
+        if built.is_err() {
+            let _ = fs::remove_file(&partial);
+        }
+        built
+    }
+
+    /// `cachegrind-runner` for `input`, with the block, cache and array-layout options that every
+    /// call needs.
+    fn simulator(&self, input: &Path, cache_bytes: u64) -> Command {
+        let mut cmd = Command::new(self.tool(&["cachegrind-runner"], Some("cachegrind-runner")));
+        cmd.arg("-i").arg(input);
+        for (option, value) in [
+            ("-B", BLOCK_BYTES),
+            ("-C", cache_bytes),
+            ("-b", BLOCK_BYTES),
+            ("-c", LL_BYTES),
+            ("-a", LL_ASSOC as u64),
+            ("--row-align", ROW_ALIGN as u64),
+        ] {
+            cmd.arg(option).arg(value.to_string());
+        }
+        cmd
+    }
+
+    /// Run a script of `new-data` that fills `output`. The directory is empty at the start, so
+    /// that no file of an earlier run stays when the script fails.
+    fn run_script(&self, script: &str, output: &Path, variables: &[(&str, &OsStr)]) -> Result<()> {
+        remove_dir(output)?;
+        fs::create_dir_all(output)?;
+        let mut cmd = Command::new(self.tool(&["python3"], None));
+        cmd.arg(self.env.repo_root.join("new-data").join(script))
+            .envs(variables.iter().copied());
+        self.run_checked(&mut cmd, script).map(|_| ())
+    }
+
+    /// The first figure of the dataset, after a check that all of them exist.
+    fn first_figure(&self) -> Result<PathBuf> {
+        let missing = missing_figures(self.dataset, self.mode, self.env);
+        if !missing.is_empty() {
+            bail!("the plot script did not write {}", missing.join(", "));
+        }
+        default_plots_for(self.dataset, self.mode, self.env)
+            .into_iter()
+            .find_map(|plot| plot.reproduced_png)
+            .ok_or_else(|| anyhow!("{} has no figures", self.dataset))
+    }
+
+    /// Run the items of a stage on up to `max_workers` threads. An item with a valid checkpoint
+    /// does not run again. A failed item does not stop the others.
+    ///
+    /// `post_item_fn` updates files for the live report, one call at a time. The caller writes the
+    /// same files after the stage, and reports the errors there.
     fn run_stage<F, P>(
         &self,
         spec: &StageSpec,
@@ -382,7 +480,7 @@ impl<'a> RunContext<'a> {
     ) -> Result<()>
     where
         F: Fn(&str) -> Result<ItemOutput> + Sync,
-        P: Fn(&str, usize, usize) + Sync,
+        P: Fn(&str) + Sync,
     {
         let total = spec.items.len();
         let stage_start = Instant::now();
@@ -393,209 +491,175 @@ impl<'a> RunContext<'a> {
         });
 
         let workers = max_workers.clamp(1, total.max(1));
-        let next_idx = AtomicUsize::new(0);
-        let completed_cnt = AtomicUsize::new(0);
-        let failed_cnt = AtomicUsize::new(0);
-        let timing_state = Mutex::new((0usize, 0.0_f64)); // (executed_non_cached, total_wall_secs)
-        let first_error: Mutex<Option<String>> = Mutex::new(None);
-
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| loop {
-                    if self.is_canceled() {
-                        break;
-                    }
-                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if idx >= total {
-                        break;
-                    }
-                    let item_key = &spec.items[idx];
-
-                    // Checkpoint recovery: skip items already completed whose output exists on disk
-                    let cached = self
-                        .db
-                        .lock()
-                        .ok()
-                        .and_then(|db| {
-                            db.is_item_completed(self.dataset, self.mode, &spec.id, item_key)
-                                .ok()
-                        })
-                        .unwrap_or(false);
-                    if cached {
-                        let done = completed_cnt.fetch_add(1, Ordering::Relaxed) + 1;
-                        let eta = compute_eta(&timing_state, done, failed_cnt.load(Ordering::Relaxed), total, workers);
-                        self.emit(WorkerEvent::ItemFinished {
-                            dataset: self.dataset,
-                            stage_id: spec.id.clone(),
-                            item_key: item_key.clone(),
-                            ok: true,
-                            wall_secs: 0.0,
-                            completed: done,
-                            total,
-                            eta_secs: eta,
-                            note: Some("cached/checkpointed".to_string()),
-                        });
-                        post_item_fn(item_key, done, total);
-                        continue;
-                    }
-
-                    let started_at = Utc::now();
-                    if let Ok(db) = self.db.lock() {
-                        let _ = db.mark_item_started(self.dataset, self.mode, &spec.id, item_key);
-                    }
-                    self.emit(WorkerEvent::ItemStarted {
-                        dataset: self.dataset,
-                        stage_id: spec.id.clone(),
-                        item_key: item_key.clone(),
-                        completed: completed_cnt.load(Ordering::Relaxed),
-                        total,
-                    });
-
-                    let item_t0 = Instant::now();
-                    let res = work_fn(item_key);
-                    let wall_secs = item_t0.elapsed().as_secs_f64();
-
-                    if let Ok(mut st) = timing_state.lock() {
-                        st.0 += 1;
-                        st.1 += wall_secs;
-                    }
-
-                    match res {
-                        Ok(out) => {
-                            let sha256 = out.output_path.as_deref().and_then(maybe_sha256);
-                            let rec = CheckpointRecord {
-                                dataset: self.dataset,
-                                mode: self.mode,
-                                stage_id: spec.id.clone(),
-                                item_key: item_key.clone(),
-                                status: StageStatus::Completed,
-                                started_at: Some(started_at),
-                                finished_at: Some(Utc::now()),
-                                wall_seconds: Some(wall_secs),
-                                exit_code: out.exit_code,
-                                output_path: out
-                                    .output_path
-                                    .as_ref()
-                                    .map(|p| p.to_string_lossy().into_owned()),
-                                sha256,
-                                error_msg: None,
-                            };
-                            if let Ok(db) = self.db.lock() {
-                                let _ = db.mark_item_finished(&rec);
-                            }
-                            let done = completed_cnt.fetch_add(1, Ordering::Relaxed) + 1;
-                            let eta = compute_eta(
-                                &timing_state,
-                                done,
-                                failed_cnt.load(Ordering::Relaxed),
-                                total,
-                                workers,
-                            );
-                            self.emit(WorkerEvent::ItemFinished {
-                                dataset: self.dataset,
-                                stage_id: spec.id.clone(),
-                                item_key: item_key.clone(),
-                                ok: true,
-                                wall_secs,
-                                completed: done,
-                                total,
-                                eta_secs: eta,
-                                note: out.note,
-                            });
-                            post_item_fn(item_key, done, total);
-                        }
-                        Err(err) if self.is_canceled() || is_canceled_error(&err) => {
-                            // User stopped the run: revert this interrupted item to Pending
-                            // rather than recording a permanent failure.
-                            if let Ok(db) = self.db.lock() {
-                                let _ = db.reset_running_item(
-                                    self.dataset,
-                                    self.mode,
-                                    &spec.id,
-                                    item_key,
-                                );
-                            }
-                            break;
-                        }
-                        Err(err) => {
-                            let err_text = format!("{err:#}");
-                            let rec = CheckpointRecord {
-                                dataset: self.dataset,
-                                mode: self.mode,
-                                stage_id: spec.id.clone(),
-                                item_key: item_key.clone(),
-                                status: StageStatus::Failed,
-                                started_at: Some(started_at),
-                                finished_at: Some(Utc::now()),
-                                wall_seconds: Some(wall_secs),
-                                exit_code: Some(1),
-                                output_path: None,
-                                sha256: None,
-                                error_msg: Some(err_text.clone()),
-                            };
-                            if let Ok(db) = self.db.lock() {
-                                let _ = db.mark_item_finished(&rec);
-                            }
-                            let fails = failed_cnt.fetch_add(1, Ordering::Relaxed) + 1;
-                            let done = completed_cnt.load(Ordering::Relaxed);
-                            let eta = compute_eta(&timing_state, done, fails, total, workers);
-                            self.emit(WorkerEvent::ItemFinished {
-                                dataset: self.dataset,
-                                stage_id: spec.id.clone(),
-                                item_key: item_key.clone(),
-                                ok: false,
-                                wall_secs,
-                                completed: done,
-                                total,
-                                eta_secs: eta,
-                                note: Some(err_text.clone()),
-                            });
-                            self.log(
-                                LogLevel::Error,
-                                format!("Stage `{}` item `{item_key}` failed: {err_text}", spec.id),
-                            );
-                            if let Ok(mut first) = first_error.lock()
-                                && first.is_none()
-                            {
-                                *first = Some(format!("{}/{}: {}", spec.id, item_key, err_text));
-                            }
-                        }
-                    }
-                });
+        let mut items: Vec<&str> = spec.items.iter().map(String::as_str).collect();
+        if workers > 1 {
+            // A long item that starts last would keep one worker busy while the others wait.
+            let expected = |item: &str| {
+                expected_item_seconds(self.mode, self.dataset, &spec.id, item).unwrap_or(0.0)
+            };
+            items.sort_by(|a, b| expected(b).total_cmp(&expected(a)));
+        }
+        let stage = StageRun { spec, workers, counts: Mutex::default() };
+        let live_files = Mutex::new(());
+        let outcome = parallel_map(&items, workers, |item| {
+            if self.run_item(&stage, item, &work_fn)? {
+                let _guard = lock(&live_files);
+                post_item_fn(item);
             }
+            Ok(())
         });
 
-        let elapsed = stage_start.elapsed().as_secs_f64();
-        let fails = failed_cnt.load(Ordering::Relaxed);
-        let stage_status = if self.is_canceled() {
-            StageStatus::Pending
-        } else if fails > 0 {
-            StageStatus::Failed
-        } else {
-            StageStatus::Completed
-        };
+        let StageCounts { failed, first_error, .. } = std::mem::take(&mut *lock(&stage.counts));
         self.emit(WorkerEvent::StageFinished {
             dataset: self.dataset,
             stage_id: spec.id.clone(),
-            status: stage_status,
-            elapsed_secs: elapsed,
+            status: if self.is_canceled() {
+                StageStatus::Pending
+            } else if outcome.is_err() || failed > 0 {
+                StageStatus::Failed
+            } else {
+                StageStatus::Completed
+            },
+            elapsed_secs: stage_start.elapsed().as_secs_f64(),
+        });
+        outcome?;
+        match first_error {
+            Some(error) => bail!("{failed} of {total} items failed. First error: {error}"),
+            None => Ok(()),
+        }
+    }
+
+    /// Run one item, unless it has a valid checkpoint. Return `true` when it made new output. An
+    /// error stops the stage: the run was canceled, or the checkpoints are not accessible.
+    fn run_item(
+        &self,
+        run: &StageRun<'_>,
+        item: &str,
+        work_fn: impl Fn(&str) -> Result<ItemOutput>,
+    ) -> Result<bool> {
+        let (dataset, mode, stage) = (self.dataset, self.mode, run.spec.id.as_str());
+        let canceled = || CanceledError(format!("{stage}/{item}"));
+        if self.is_canceled() {
+            return Err(canceled().into());
+        }
+        if self.checkpoints(|db| db.is_item_completed(dataset, mode, stage, item))? {
+            lock(&run.counts).completed += 1;
+            let note = Some("cached/checkpointed".to_string());
+            self.emit_item_finished(run, item, true, 0.0, note);
+            return Ok(false);
+        }
+
+        self.checkpoints(|db| {
+            // The tables use the output of each earlier item, and the figures use the tables.
+            if stage != SUMMARY_STAGE || item == run.spec.items[0] {
+                db.reset_stage(dataset, mode, SUMMARY_STAGE)?;
+            }
+            db.mark_item_started(dataset, mode, stage, item)
+        })?;
+        self.emit(WorkerEvent::ItemStarted {
+            dataset,
+            stage_id: stage.to_string(),
+            item_key: item.to_string(),
+            completed: lock(&run.counts).completed,
+            total: run.spec.items.len(),
         });
 
-        if self.is_canceled() {
-            return Err(CanceledError(format!("stage `{}`", spec.id)).into());
+        let start = Instant::now();
+        let outcome = work_fn(item).and_then(|out| match &out.output_path {
+            Some(path) if !path.exists() => bail!("{} was not written", path.display()),
+            _ => Ok(out),
+        });
+        let wall_secs = start.elapsed().as_secs_f64();
+        if let Err(err) = &outcome
+            && (self.is_canceled() || is_canceled_error(err))
+        {
+            self.checkpoints(|db| db.reset_running_item(dataset, mode, stage, item))?;
+            return Err(canceled().into());
         }
-        if fails > 0 {
-            let sample = first_error
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .unwrap_or_else(|| "unknown error".to_string());
-            bail!(
-                "stage `{}` had {fails}/{total} failed items (first error: {sample})",
-                spec.id
-            );
+
+        let mut record = match &outcome {
+            Ok(out) => CheckpointRecord {
+                exit_code: out.exit_code,
+                ..self.record(stage, item, StageStatus::Completed, out.output_path.as_deref())
+            },
+            Err(err) => CheckpointRecord {
+                exit_code: Some(1),
+                error_msg: Some(format!("{err:#}")),
+                ..self.record(stage, item, StageStatus::Failed, None)
+            },
+        };
+        record.wall_seconds = Some(wall_secs);
+        self.checkpoints(|db| db.mark_item_finished(&record))?;
+
+        let (ok, note) = match outcome {
+            Ok(out) => (true, out.note),
+            Err(_) => (false, record.error_msg),
+        };
+        {
+            let mut counts = lock(&run.counts);
+            counts.executed += 1;
+            counts.seconds += wall_secs;
+            if ok {
+                counts.completed += 1;
+            } else {
+                counts.failed += 1;
+                let error = format!("{stage}/{item}: {}", note.as_deref().unwrap_or_default());
+                self.log(LogLevel::Error, &error);
+                counts.first_error.get_or_insert(error);
+            }
         }
-        Ok(())
+        self.emit_item_finished(run, item, ok, wall_secs, note);
+        Ok(ok)
+    }
+
+    fn emit_item_finished(
+        &self,
+        run: &StageRun<'_>,
+        item: &str,
+        ok: bool,
+        wall_secs: f64,
+        note: Option<String>,
+    ) {
+        let total = run.spec.items.len();
+        let (completed, eta_secs) = {
+            let counts = lock(&run.counts);
+            (counts.completed, counts.remaining_seconds(total, run.workers))
+        };
+        self.emit(WorkerEvent::ItemFinished {
+            dataset: self.dataset,
+            stage_id: run.spec.id.clone(),
+            item_key: item.to_string(),
+            ok,
+            wall_secs,
+            completed,
+            total,
+            eta_secs,
+            note,
+        });
+    }
+
+    /// A checkpoint of an item of this dataset, with the digest of its output.
+    fn record(
+        &self,
+        stage: &str,
+        item: &str,
+        status: StageStatus,
+        output: Option<&Path>,
+    ) -> CheckpointRecord {
+        CheckpointRecord {
+            dataset: self.dataset,
+            mode: self.mode,
+            stage_id: stage.to_string(),
+            item_key: item.to_string(),
+            status,
+            started_at: None,
+            finished_at: None,
+            wall_seconds: None,
+            exit_code: None,
+            output_path: output.map(|path| path.to_string_lossy().into_owned()),
+            sha256: output.and_then(maybe_sha256),
+            error_msg: None,
+        }
     }
 
     fn skip_stage(&self, spec: &StageSpec, reason: &str) {
@@ -606,23 +670,13 @@ impl<'a> RunContext<'a> {
             total_items: total,
         });
         for (idx, item_key) in spec.items.iter().enumerate() {
-            let rec = CheckpointRecord {
-                dataset: self.dataset,
-                mode: self.mode,
-                stage_id: spec.id.clone(),
-                item_key: item_key.clone(),
-                status: StageStatus::Skipped,
-                started_at: Some(Utc::now()),
-                finished_at: Some(Utc::now()),
+            let record = CheckpointRecord {
                 wall_seconds: Some(0.0),
-                exit_code: Some(0),
-                output_path: None,
-                sha256: None,
                 error_msg: Some(reason.to_string()),
+                ..self.record(&spec.id, item_key, StageStatus::Skipped, None)
             };
-            if let Ok(db) = self.db.lock() {
-                let _ = db.mark_item_finished(&rec);
-            }
+            // The next run skips an item again when this record is not saved.
+            let _ = lock(&self.db).mark_item_finished(&record);
             self.emit(WorkerEvent::ItemFinished {
                 dataset: self.dataset,
                 stage_id: spec.id.clone(),
@@ -644,23 +698,37 @@ impl<'a> RunContext<'a> {
     }
 }
 
-fn compute_eta(
-    timing_state: &Mutex<(usize, f64)>,
-    completed: usize,
-    failed: usize,
-    total: usize,
-    workers: usize,
-) -> Option<f64> {
-    let remaining = total.saturating_sub(completed + failed);
-    if remaining == 0 {
-        return Some(0.0);
+impl StageCounts {
+    /// Expected time for the items that are left, from the mean time of those that ran.
+    fn remaining_seconds(&self, total: usize, workers: usize) -> Option<f64> {
+        let left = total - self.completed - self.failed;
+        if left == 0 {
+            return Some(0.0);
+        }
+        (self.executed > 0)
+            .then(|| self.seconds / self.executed as f64 * left as f64 / workers as f64)
     }
-    let (executed, total_wall) = timing_state.lock().ok().map(|g| *g)?;
-    if executed == 0 {
-        return None;
+}
+
+/// Lock `mutex`. A thread that panics stops the run, so a poisoned lock needs no other handling.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn remove_dir(path: &Path) -> Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result.with_context(|| format!("failed to delete {}", path.display())),
     }
-    let avg_wall = total_wall / executed as f64;
-    Some((avg_wall * remaining as f64) / workers.max(1) as f64)
+}
+
+/// Ids of the figures that `dataset` makes in `mode` and that do not exist.
+fn missing_figures(dataset: DatasetId, mode: RunMode, env: &EnvInfo) -> Vec<String> {
+    default_plots_for(dataset, mode, env)
+        .into_iter()
+        .filter(|plot| plot.reproduced_png.is_none())
+        .map(|plot| plot.id)
+        .collect()
 }
 
 fn maybe_sha256(path: &Path) -> Option<String> {
@@ -695,15 +763,7 @@ fn build_initial_stage_progress(
                 }
                 elapsed += cp.wall_seconds.unwrap_or(0.0);
                 match cp.status {
-                    StageStatus::Completed => {
-                        let exists = cp
-                            .output_path
-                            .as_deref()
-                            .is_none_or(|p| Path::new(p).exists());
-                        if exists {
-                            completed += 1;
-                        }
-                    }
+                    StageStatus::Completed => completed += 1,
                     StageStatus::Skipped => skipped += 1,
                     StageStatus::Failed => failed += 1,
                     _ => {}
@@ -741,10 +801,14 @@ fn split_suite_kernel(item: &str) -> Result<(&str, &str)> {
         .ok_or_else(|| anyhow!("invalid suite/kernel item key `{item}`"))
 }
 
-fn tail_lines(text: &str, max_lines: usize) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(max_lines);
-    lines[start..].join(" | ")
+/// Name of a trace program in messages.
+fn trace_label(exe: &Path) -> String {
+    format!("trace program {}", exe.file_name().unwrap_or(exe.as_os_str()).to_string_lossy())
+}
+
+/// Load a curve that the analyzer wrote.
+fn load_model(path: &Path) -> Result<MrcModel> {
+    MrcModel::load(path).ok_or_else(|| anyhow!("{} has no miss-ratio curve", path.display()))
 }
 
 /// Pipe a trace generator binary directly into `dineroIV` and parse `(fetches, misses)`.
@@ -784,40 +848,24 @@ fn run_dinero_pipe(
     let (gen_out, d4_out) = cancel.run_piped(
         &mut gen_cmd,
         &mut d4_cmd,
-        &format!("dineroIV pipe {}", exe.display()),
+        &format!("dineroIV for {}", trace_label(exe)),
     )?;
     let wall = t0.elapsed().as_secs_f64();
 
-    if !gen_out.status.success() {
-        bail!(
-            "trace generator {} failed ({}): {}",
-            exe.display(),
-            gen_out.status.code().unwrap_or(-1),
-            tail_lines(&String::from_utf8_lossy(&gen_out.stderr), 6)
-        );
-    }
-    if !d4_out.status.success() {
-        bail!(
-            "dineroIV failed ({}): {}",
-            d4_out.status.code().unwrap_or(-1),
-            tail_lines(&String::from_utf8_lossy(&d4_out.stderr), 6)
-        );
-    }
+    // Check the simulator first: when it stops early, the generator fails too.
+    check_success(&d4_out, &format!("dineroIV for {}", trace_label(exe)))?;
+    check_success(&gen_out, &trace_label(exe))?;
 
     let stdout = String::from_utf8_lossy(&d4_out.stdout);
-    let mut fetches = 0u64;
-    let mut misses = 0u64;
-    for line in stdout.lines() {
-        if line.starts_with(" Demand Fetches") {
-            if let Some(tok) = line.split_whitespace().nth(2) {
-                fetches = tok.parse::<u64>().unwrap_or(0);
-            }
-        } else if line.starts_with(" Demand Misses")
-            && let Some(tok) = line.split_whitespace().nth(2)
-        {
-            misses = tok.parse::<u64>().unwrap_or(0);
-        }
-    }
+    let counter = |name: &str| {
+        stdout
+            .lines()
+            .find(|line| line.starts_with(name))
+            .and_then(|line| line.split_whitespace().nth(2)?.parse::<u64>().ok())
+            .ok_or_else(|| anyhow!("dineroIV printed no `{}` for {}", name.trim(), exe.display()))
+    };
+    let fetches = counter(" Demand Fetches")?;
+    let misses = counter(" Demand Misses")?;
     if fetches == 0 {
         bail!("dineroIV reported 0 demand fetches for {}", exe.display());
     }
@@ -828,14 +876,74 @@ fn atomic_write_string(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!(
-        "{}.tmp.{}",
-        path.extension().and_then(|s| s.to_str()).unwrap_or("tmp"),
-        std::process::id()
-    ));
-    fs::write(&tmp, content)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    let mut partial = path.as_os_str().to_owned();
+    partial.push(".partial");
+    fs::write(&partial, content)
+        .and_then(|()| fs::rename(&partial, path))
+        .with_context(|| format!("failed to write {}", path.display()))
+}
+
+/// Write `header` and the rows of the finished items to `dest`.
+fn join_rows(dest: &Path, header: &str, parts: impl IntoIterator<Item = PathBuf>) -> Result<()> {
+    let mut text = format!("{header}\n");
+    for part in parts {
+        match fs::read_to_string(&part) {
+            Ok(rows) => text.push_str(&rows),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).with_context(|| format!("failed to read {}", part.display())),
+        }
+    }
+    atomic_write_string(dest, &text)
+}
+
+/// Update a file for the live report. The end of the stage writes it again and reports the error.
+fn update_live(result: Result<()>) {
+    if let Err(err) = result {
+        tracing::debug!("live file not updated: {err:#}");
+    }
+}
+
+fn find_stage<'a>(specs: &'a [StageSpec], id: &str) -> Result<&'a StageSpec> {
+    specs
+        .iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| anyhow!("the dataset has no stage `{id}`"))
+}
+
+/// Apply `f` to every item on `threads` threads. The results keep the order of `items`. After an
+/// error, no new item starts.
+fn parallel_map<T: Sync, R: Send>(
+    items: &[T],
+    threads: usize,
+    f: impl Fn(&T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    let next = AtomicUsize::new(0);
+    let mut results: Vec<(usize, Result<R>)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads.clamp(1, items.len().max(1)))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(index) else { break };
+                        let result = f(item);
+                        let failed = result.is_err();
+                        done.push((index, result));
+                        if failed {
+                            next.store(items.len(), Ordering::Relaxed);
+                        }
+                    }
+                    done
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().expect("worker thread panicked"))
+            .collect()
+    });
+    results.sort_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
 }
 
 // ============================================================================
@@ -843,282 +951,143 @@ fn atomic_write_string(path: &Path, content: &str) -> Result<()> {
 // ============================================================================
 
 fn run_fa_accuracy(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String> {
-    let analyzer = ctx.tool(&["analyzer"], Some("analyzer"));
-    let runner = ctx.tool(&["cachegrind-runner"], Some("cachegrind-runner"));
     let dinero = ctx.tool(&["dineroIV"], None);
-    let python = ctx.tool(&["python3"], None);
-
-    let pred_dir = ctx.work_dir.join("predictions");
     let cg_dir = ctx.work_dir.join("cachegrind");
     let d4_dir = ctx.work_dir.join("dinero");
-    fs::create_dir_all(pred_dir.join("einsum"))?;
-    fs::create_dir_all(pred_dir.join("polybench"))?;
     fs::create_dir_all(cg_dir.join("items"))?;
     fs::create_dir_all(d4_dir.join("build"))?;
 
-    let csv_lock = Mutex::new(());
+    const HEADER: &str = "suite,kernel,cache_bytes,misses,total_access,wall_seconds";
+    let assemble = |items: &Path, dest: &Path, suite: &str| {
+        assemble_suite_csv(items, &dest.join(format!("{suite}.csv")), suite, HEADER, ctx.mode)
+    };
 
-    // Stage 1: predict
-    let predict_spec = &specs[0];
-    ctx.run_stage(
-        predict_spec,
-        ctx.cfg.analyzer_jobs.max(1),
-        |item_key| {
-            let (suite, kernel) = split_suite_kernel(item_key)?;
-            let input = kernel_mlir_path(&ctx.env.repo_root, suite, kernel);
-            let out = pred_dir.join(suite).join(format!("{kernel}.json"));
-            let tmp = pred_dir.join(suite).join(format!("{kernel}.json.tmp"));
-            let t0 = Instant::now();
-            let mut cmd = Command::new(&analyzer);
-            ctx.apply_symbolica_env(&mut cmd);
-            cmd.args(["-i"])
-                .arg(&input)
-                .args(["--json", "-o"])
-                .arg(&tmp)
-                .args([
-                    "barvinok",
-                    &format!("--block-size={ELEMENTS_PER_BLOCK}"),
-                    "--barvinok-arg=--approximation-method=scale",
-                    "--infinite-repeat",
-                ]);
-            ctx.run_checked(&mut cmd, &format!("analyzer {item_key}"))?;
-            fs::rename(&tmp, &out)?;
-            let wall = t0.elapsed().as_secs_f64();
-            let timing_item = pred_dir.join(suite).join(format!("{kernel}.timing"));
-            fs::write(&timing_item, format!("{suite},{kernel},{wall:.3},0\n"))?;
-            Ok(ItemOutput::ok(Some(out)))
-        },
-        |_item, done, total| {
-            if let Ok(_g) = csv_lock.lock() {
-                let _ = assemble_fa_timing(&pred_dir, ctx.mode);
-            }
-            ctx.emit_live_partial(&format!("FA predictions: {done}/{total} kernels derived"));
-        },
-    )?;
+    let predict = || {
+        let spec = find_stage(specs, "predict")?;
+        ctx.run_stage(
+            spec,
+            stage_workers(DatasetId::FaAccuracy, &spec.id, ctx.cfg),
+            |item_key| {
+                let (suite, kernel) = split_suite_kernel(item_key)?;
+                Ok(ItemOutput::ok(Some(ctx.derive_fa_prediction(suite, kernel)?)))
+            },
+            |_item| update_live(ctx.assemble_fa_timing().map(|_| ())),
+        )
+    };
 
-    // Stage 2: cachegrind
-    let cg_spec = &specs[1];
-    let cg_sizes_csv: String = cachegrind_sizes(ctx.mode)
-        .iter()
-        .map(u64::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    let cg_rayon = ctx.cfg.rayon_threads.max(ctx.cfg.sim_jobs).max(1);
-
-    ctx.run_stage(
-        cg_spec,
-        1, // Saturate cores via RAYON_NUM_THREADS so individual kernels finish quickly for live partial metrics
-        |item_key| {
-            let (suite, kernel) = split_suite_kernel(item_key)?;
-            let input = kernel_mlir_path(&ctx.env.repo_root, suite, kernel);
-            let item_db = cg_dir.join("items").join(format!("{suite}-{kernel}.db"));
-            let item_csv = cg_dir.join("items").join(format!("{suite}-{kernel}.csv"));
-            let _ = fs::remove_file(&item_db);
-
-            let mut cmd = Command::new(&runner);
-            cmd.env("RAYON_NUM_THREADS", cg_rayon.to_string())
-                .args(["-i"])
-                .arg(&input)
-                .args([
-                    "-B",
-                    &BLOCK_BYTES.to_string(),
-                    "-C",
-                    &MAX_CACHE_BYTES.to_string(),
-                    "-b",
-                    &BLOCK_BYTES.to_string(),
-                    "-c",
-                    &LL_BYTES.to_string(),
-                    "-a",
-                    &LL_ASSOC.to_string(),
-                    "--row-align",
-                    &ROW_ALIGN.to_string(),
-                    "--cache-sizes",
-                    &cg_sizes_csv,
-                    "--no-cooldown",
-                    "-d",
-                ])
-                .arg(&item_db);
-            ctx.run_checked(&mut cmd, &format!("cachegrind {item_key}"))?;
-            export_fa_cachegrind_db(&item_db, &item_csv, suite)?;
-            Ok(ItemOutput::ok(Some(item_csv)))
-        },
-        |item, done, total| {
-            if let Ok((suite, _)) = split_suite_kernel(item)
-                && let Ok(_g) = csv_lock.lock()
-            {
-                let _ = assemble_suite_csv(
-                    &cg_dir.join("items"),
-                    &cg_dir.join(format!("{suite}.csv")),
-                    suite,
-                    "suite,kernel,cache_bytes,misses,total_access,wall_seconds",
-                    ctx.mode,
-                    DatasetId::FaAccuracy,
-                );
-            }
-            ctx.emit_live_partial(&format!(
-                "FA Cachegrind: {done}/{total} kernels simulated"
-            ));
-        },
-    )?;
-
-    // Stage 3: dinero
-    let d4_spec = &specs[2];
-    let mut d4_sizes = dinero_sizes(ctx.mode);
-    d4_sizes.reverse(); // Largest FA capacities first
-
-    ctx.run_stage(
-        d4_spec,
-        ctx.cfg.sim_jobs.max(1),
-        |item_key| {
-            let (suite, kernel) = split_suite_kernel(item_key)?;
-            let input = kernel_mlir_path(&ctx.env.repo_root, suite, kernel);
-            let exe = d4_dir.join("build").join(format!("{suite}-{kernel}"));
-            let cxx = d4_dir.join("build").join(format!("{suite}-{kernel}.cxx"));
-            let item_csv = d4_dir.join("build").join(format!("{suite}-{kernel}.csv"));
-
-            if !exe.exists() {
-                let mut cmd = Command::new(&runner);
-                cmd.args(["-i"])
-                    .arg(&input)
-                    .args([
-                        "-B",
-                        &BLOCK_BYTES.to_string(),
-                        "-C",
-                        &MAX_CACHE_BYTES.to_string(),
-                        "-b",
-                        &BLOCK_BYTES.to_string(),
-                        "-c",
-                        &LL_BYTES.to_string(),
-                        "-a",
-                        &LL_ASSOC.to_string(),
-                        "--row-align",
-                        &ROW_ALIGN.to_string(),
-                        "--emit-trace-program",
-                    ])
-                    .arg(&exe)
-                    .args(["--dump-program"])
-                    .arg(&cxx);
-                ctx.run_checked(&mut cmd, &format!("emit dinero generator {item_key}"))?;
-            }
-
-            let mut rows = BTreeMap::<u64, String>::new();
-            for &size in &d4_sizes {
-                if ctx.is_canceled() {
-                    return Err(CanceledError("dineroIV sweep".to_string()).into());
+    let cachegrind = || {
+        let spec = find_stage(specs, "cachegrind")?;
+        let sizes = cachegrind_sizes(ctx.mode)
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let workers = stage_workers(DatasetId::FaAccuracy, &spec.id, ctx.cfg);
+        let threads = ctx.cfg.sim_jobs.div_ceil(workers).max(1);
+        ctx.run_stage(
+            spec,
+            workers,
+            |item_key| {
+                let (suite, kernel) = split_suite_kernel(item_key)?;
+                let input = kernel_mlir_path(&ctx.env.repo_root, suite, kernel);
+                let item_db = cg_dir.join("items").join(format!("{suite}-{kernel}.db"));
+                let item_csv = cg_dir.join("items").join(format!("{suite}-{kernel}.csv"));
+                let _ = fs::remove_file(&item_db);
+                let mut cmd = ctx.simulator(&input, MAX_CACHE_BYTES);
+                cmd.env("RAYON_NUM_THREADS", threads.to_string())
+                    .args(["--cache-sizes", &sizes, "--no-cooldown", "-d"])
+                    .arg(&item_db);
+                ctx.run_checked(&mut cmd, &format!("cachegrind {item_key}"))?;
+                export_fa_cachegrind_db(&item_db, &item_csv, suite)?;
+                Ok(ItemOutput::ok(Some(item_csv)))
+            },
+            |item| {
+                if let Ok((suite, _)) = split_suite_kernel(item) {
+                    update_live(assemble(&cg_dir.join("items"), &cg_dir, suite));
                 }
-                let assoc = (size / BLOCK_BYTES) as usize;
-                let (fetches, misses, wall) =
-                    run_dinero_pipe(&exe, &dinero, size, assoc, None, &ctx.cancel)?;
-                rows.insert(
-                    size,
-                    format!("{suite},{kernel},{size},{misses},{fetches},{wall:.3}\n"),
-                );
-            }
-            let mut content = String::new();
-            for line in rows.values() {
-                content.push_str(line);
-            }
-            atomic_write_string(&item_csv, &content)?;
-            Ok(ItemOutput::ok(Some(item_csv)))
-        },
-        |item, done, total| {
-            if let Ok((suite, _)) = split_suite_kernel(item)
-                && let Ok(_g) = csv_lock.lock()
-            {
-                let _ = assemble_suite_csv(
-                    &d4_dir.join("build"),
-                    &d4_dir.join(format!("{suite}.csv")),
-                    suite,
-                    "suite,kernel,cache_bytes,misses,total_access,wall_seconds",
-                    ctx.mode,
-                    DatasetId::FaAccuracy,
-                );
-            }
-            ctx.emit_live_partial(&format!("FA Dinero IV: {done}/{total} kernels simulated"));
-        },
-    )?;
+            },
+        )
+    };
 
-    // Ensure suite CSVs are assembled even if every item was cached
-    for suite in ["einsum", "polybench"] {
-        let _ = assemble_suite_csv(
-            &cg_dir.join("items"),
-            &cg_dir.join(format!("{suite}.csv")),
-            suite,
-            "suite,kernel,cache_bytes,misses,total_access,wall_seconds",
-            ctx.mode,
-            DatasetId::FaAccuracy,
-        );
-        let _ = assemble_suite_csv(
-            &d4_dir.join("build"),
-            &d4_dir.join(format!("{suite}.csv")),
-            suite,
-            "suite,kernel,cache_bytes,misses,total_access,wall_seconds",
-            ctx.mode,
-            DatasetId::FaAccuracy,
-        );
+    let dinero_sweep = || {
+        let spec = find_stage(specs, "dinero")?;
+        // The largest capacities are the slowest.
+        let mut sizes = dinero_sizes(ctx.mode);
+        sizes.reverse();
+        let workers = stage_workers(DatasetId::FaAccuracy, &spec.id, ctx.cfg);
+        let threads = ctx.cfg.sim_jobs.div_ceil(workers).max(1);
+        ctx.run_stage(
+            spec,
+            workers,
+            |item_key| {
+                let (suite, kernel) = split_suite_kernel(item_key)?;
+                let input = kernel_mlir_path(&ctx.env.repo_root, suite, kernel);
+                let build = d4_dir.join("build");
+                let exe = build.join(format!("{suite}-{kernel}"));
+                let item_csv = build.join(format!("{suite}-{kernel}.csv"));
+                ctx.build_trace_program(&input, &exe, &[])?;
+                let rows = parallel_map(&sizes, threads, |&size| {
+                    if ctx.is_canceled() {
+                        return Err(CanceledError("dineroIV sweep".to_string()).into());
+                    }
+                    let assoc = (size / BLOCK_BYTES) as usize;
+                    let (fetches, misses, wall) =
+                        run_dinero_pipe(&exe, &dinero, size, assoc, None, &ctx.cancel)?;
+                    Ok(format!("{suite},{kernel},{size},{misses},{fetches},{wall:.3}\n"))
+                })?;
+                let content: String = rows.into_iter().rev().collect();
+                atomic_write_string(&item_csv, &content)?;
+                Ok(ItemOutput::ok(Some(item_csv)))
+            },
+            |item| {
+                if let Ok((suite, _)) = split_suite_kernel(item) {
+                    update_live(assemble(&d4_dir.join("build"), &d4_dir, suite));
+                }
+            },
+        )
+    };
+
+    // A derivation uses one thread, so it runs next to the simulations.
+    std::thread::scope(|scope| {
+        let derivations = scope.spawn(predict);
+        let simulations = cachegrind().and_then(|()| dinero_sweep());
+        let derivations = derivations
+            .join()
+            .unwrap_or_else(|_| Err(anyhow!("the derivation thread panicked")));
+        simulations.and(derivations)
+    })?;
+
+    // Assemble the suite files also when every item came from a checkpoint.
+    for suite in ["einsum", "polybench", ADDITIONAL_SUITE] {
+        assemble(&cg_dir.join("items"), &cg_dir, suite)?;
+        if suite != ADDITIONAL_SUITE {
+            assemble(&d4_dir.join("build"), &d4_dir, suite)?;
+        }
     }
+    ctx.assemble_fa_timing()?;
 
     // Stage 4: summarize & plot
-    let sum_spec = &specs[3];
-    let scripts_dir = ctx.env.repo_root.join("new-data").join("scripts");
     ctx.run_stage(
-        sum_spec,
+        find_stage(specs, SUMMARY_STAGE)?,
         1,
-        |item_key| match item_key {
-            "summarize" => {
-                let mut cmd = Command::new(&python);
-                cmd.arg(scripts_dir.join("50-summarize.py"))
-                    .env("NEWDATA_OUT", ctx.work_dir)
-                    .env("ANALYZER", &analyzer)
-                    .env("RUNNER", &runner)
-                    .env("DINERO", &dinero);
-                if let Err(err) = ctx.run_checked(&mut cmd, "50-summarize.py") {
-                    if is_canceled_error(&err) {
-                        return Err(err);
-                    }
-                    ctx.log(
-                        LogLevel::Warn,
-                        format!("50-summarize.py fallback triggered: {err:#}"),
-                    );
-                    write_fa_fallback_tables(ctx.work_dir, ctx.mode)?;
+        |item_key| {
+            let variables = [("NEWDATA_OUT", ctx.work_dir.as_os_str())];
+            match item_key {
+                "summarize" => {
+                    let tables = ctx.work_dir.join("tables");
+                    ctx.run_script("scripts/50-summarize.py", &tables, &variables)?;
+                    Ok(ItemOutput::ok(Some(tables.join("curves.csv"))))
                 }
-                Ok(ItemOutput::ok(Some(
-                    ctx.work_dir.join("tables").join("curves.csv"),
-                )))
-            }
-            "plot" => {
-                let fig_dir = ctx.work_dir.join("figures");
-                fs::create_dir_all(&fig_dir)?;
-                let plotted_ok = if ctx.mode == RunMode::Full {
-                    let mut cmd = Command::new(&python);
-                    cmd.arg(scripts_dir.join("60-plot.py"))
-                        .env("NEWDATA_OUT", ctx.work_dir);
-                    match ctx.run_checked(&mut cmd, "60-plot.py") {
-                        Ok(_) => true,
-                        Err(err) if is_canceled_error(&err) => return Err(err),
-                        Err(_) => false,
-                    }
-                } else {
-                    false
-                };
-                if !plotted_ok {
-                    // Quick mode subset (or fallback): render only the completed kernels cleanly
-                    if let Err(err) = render_fa_subset_plots(&python, ctx.work_dir, &ctx.cancel) {
-                        if is_canceled_error(&err) {
-                            return Err(err);
-                        }
-                        ctx.log(
-                            LogLevel::Warn,
-                            format!("FA subset matplotlib plot skipped ({err:#}); live TUI curves remain available."),
-                        );
-                    }
+                "plot" => {
+                    let figures = ctx.work_dir.join("figures");
+                    ctx.run_script("scripts/60-plot.py", &figures, &variables)?;
+                    ctx.sync_plots();
+                    Ok(ItemOutput::ok(Some(ctx.first_figure()?)))
                 }
-                ctx.sync_plots();
-                Ok(ItemOutput::ok(Some(fig_dir)))
+                other => bail!("unknown FA summarize_plot item `{other}`"),
             }
-            other => bail!("unknown FA summarize_plot item `{other}`"),
         },
-        |_item, _done, _total| {},
+        |_item| {},
     )?;
 
     Ok(format!(
@@ -1126,17 +1095,6 @@ fn run_fa_accuracy(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String> 
         ctx.mode.as_str(),
         kernels_for(DatasetId::FaAccuracy, ctx.mode).len()
     ))
-}
-
-fn assemble_fa_timing(pred_dir: &Path, mode: RunMode) -> Result<()> {
-    let mut out = String::from("suite,kernel,wall_seconds,exit_code\n");
-    for (suite, kernel) in kernels_for(DatasetId::FaAccuracy, mode) {
-        let p = pred_dir.join(&suite).join(format!("{kernel}.timing"));
-        if let Ok(line) = fs::read_to_string(&p) {
-            out.push_str(&line);
-        }
-    }
-    atomic_write_string(&pred_dir.join("timing.csv"), &out)
 }
 
 fn export_fa_cachegrind_db(db_path: &Path, csv_path: &Path, suite: &str) -> Result<()> {
@@ -1169,155 +1127,18 @@ fn assemble_suite_csv(
     suite: &str,
     header: &str,
     mode: RunMode,
-    dataset: DatasetId,
 ) -> Result<()> {
-    let mut buf = format!("{header}\n");
-    for (s, kernel) in kernels_for(dataset, mode) {
-        if s != suite {
-            continue;
-        }
-        let item_path = items_dir.join(format!("{suite}-{kernel}.csv"));
-        if let Ok(text) = fs::read_to_string(&item_path) {
-            buf.push_str(&text);
-        }
-    }
-    atomic_write_string(dest, &buf)
-}
-
-fn write_fa_fallback_tables(work_dir: &Path, mode: RunMode) -> Result<()> {
-    use crate::datasets::metrics::MrcModel;
-    let tables = work_dir.join("tables");
-    fs::create_dir_all(&tables)?;
-    let mut curves_buf =
-        String::from("suite,kernel,source,cache_bytes,miss_ratio,misses,total_access\n");
-    for (suite, kernel) in kernels_for(DatasetId::FaAccuracy, mode) {
-        let mpath = work_dir
-            .join("predictions")
-            .join(&suite)
-            .join(format!("{kernel}.json"));
-        if let Some(m) = MrcModel::load(&mpath) {
-            for (&t, &r) in m.turning_points.iter().zip(m.miss_ratio.iter()) {
-                curves_buf.push_str(&format!(
-                    "{suite},{kernel},model,{:.6},{:.8},,{:.0}\n",
-                    t * BLOCK_BYTES as f64,
-                    r.max(m.cold_floor),
-                    m.total_access
-                ));
-            }
-        }
-        for sim in ["cachegrind", "dinero"] {
-            let spath = work_dir.join(sim).join(format!("{suite}.csv"));
-            if let Ok(mut rdr) = csv::Reader::from_path(&spath) {
-                for rec in rdr.records().flatten() {
-                    if rec.get(1) == Some(kernel.as_str())
-                        && let (Some(sz), Some(m), Some(t)) = (
-                            rec.get(2),
-                            rec.get(3).and_then(|v| v.parse::<f64>().ok()),
-                            rec.get(4).and_then(|v| v.parse::<f64>().ok()),
-                        )
-                        && t > 0.0
-                    {
-                        curves_buf.push_str(&format!(
-                            "{suite},{kernel},{sim},{sz},{:.8},{:.0},{:.0}\n",
-                            m / t,
-                            m,
-                            t
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    atomic_write_string(&tables.join("curves.csv"), &curves_buf)
-}
-
-fn render_fa_subset_plots(python: &Path, work_dir: &Path, cancel: &CancelHandle) -> Result<()> {
-    let script = r##"
-import csv, os
-from collections import defaultdict
-from pathlib import Path
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-import numpy as np
-
-root = Path(os.environ["NEWDATA_OUT"])
-fig_dir = root / "figures"
-fig_dir.mkdir(parents=True, exist_ok=True)
-data = defaultdict(lambda: defaultdict(list))
-with open(root / "tables" / "curves.csv") as f:
-    for r in csv.DictReader(f):
-        data[(r["suite"], r["kernel"])][r["source"]].append((float(r["cache_bytes"]), float(r["miss_ratio"])))
-
-items = sorted(data.keys())
-if not items:
-    raise SystemExit(0)
-
-ncols = min(4, len(items))
-nrows = (len(items) + ncols - 1) // ncols
-fig, axes = plt.subplots(nrows, ncols, figsize=(2.6 * ncols, 2.0 * nrows), squeeze=False, sharex=True, sharey=True)
-for ax, (suite, kernel) in zip(axes.flat, items):
-    d = data[(suite, kernel)]
-    ax.set_xscale("log", base=2)
-    if d["model"]:
-        pts = sorted(d["model"])
-        xs = [p[0] for p in pts]
-        ys = [100 * p[1] for p in pts]
-        ax.step(xs, ys, where="post", color="#2a78d6", lw=1.4, label="model")
-    if d["cachegrind"]:
-        pts = sorted(d["cachegrind"])
-        ax.plot([p[0] for p in pts], [100 * p[1] for p in pts], "o", ms=2.5, color="#3d3d3a", label="Cachegrind")
-    if d["dinero"]:
-        pts = sorted(d["dinero"])
-        ax.plot([p[0] for p in pts], [100 * p[1] for p in pts], "D", ms=3.2, mfc="none", mec="#eb6834", label="Dinero IV")
-    ax.set_title(kernel.replace("_pattern", "").replace("_", " "), fontsize=7)
-    ax.set_ylim(0, 104)
-    ax.grid(True, alpha=0.3)
-for ax in axes.flat[len(items):]:
-    ax.axis("off")
-axes.flat[0].legend(fontsize=6, frameon=False)
-fig.tight_layout()
-for ext in ("png", "pdf"):
-    fig.savefig(fig_dir / f"mrc-main.{ext}", dpi=180, bbox_inches="tight")
-plt.close(fig)
-
-# Error CDF for present Cachegrind points
-errs = defaultdict(list)
-for (suite, kernel), d in data.items():
-    model = sorted(d["model"])
-    if not model:
-        continue
-    for sz, sr in d["cachegrind"]:
-        pr = model[0][1]
-        for x, y in model:
-            if x <= sz:
-                pr = y
-            else:
-                break
-        errs[suite].append(abs(pr - sr) * 100)
-if errs:
-    fig, ax = plt.subplots(figsize=(3.4, 2.2))
-    colors = {"einsum": "#2a78d6", "polybench": "#eb6834"}
-    for suite, xs in sorted(errs.items()):
-        xs = np.sort(xs)
-        ax.step(np.concatenate([[1e-4], xs]), np.concatenate([[0], np.arange(1, len(xs)+1)/len(xs)])*100,
-                where="post", color=colors.get(suite, "#1baf7a"), lw=1.4, label=f"{suite} ({len(xs)} pts)")
-    ax.set_xscale("log")
-    ax.set_xlim(1e-3, 100)
-    ax.set_ylim(0, 100)
-    ax.set_xlabel("|predicted - simulated| (pp)")
-    ax.set_ylabel("share (%)")
-    ax.legend(frameon=False, fontsize=7)
-    ax.grid(True, alpha=0.3)
-    fig.tight_layout()
-    for ext in ("png", "pdf"):
-        fig.savefig(fig_dir / f"error-cdf.{ext}", dpi=180, bbox_inches="tight")
-    plt.close(fig)
-"##;
-    let mut cmd = Command::new(python);
-    cmd.args(["-c", script]).env("NEWDATA_OUT", work_dir);
-    cancel.run_checked(&mut cmd, "FA subset matplotlib plots")?;
-    Ok(())
+    let kernels: Vec<String> = if suite == ADDITIONAL_SUITE {
+        additional_kernels_for(mode).iter().map(ToString::to_string).collect()
+    } else {
+        kernels_for(DatasetId::FaAccuracy, mode)
+            .into_iter()
+            .filter(|(s, _)| s == suite)
+            .map(|(_, kernel)| kernel)
+            .collect()
+    };
+    let parts = kernels.iter().map(|kernel| items_dir.join(format!("{suite}-{kernel}.csv")));
+    join_rows(dest, header, parts)
 }
 
 // ============================================================================
@@ -1340,9 +1161,7 @@ fn parse_assoc_item(item: &str) -> Result<(&str, &str, usize, bool)> {
 
 fn run_associativity(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String> {
     let assoc_conv = ctx.tool(&["assoc-conv"], Some("assoc-conv"));
-    let runner = ctx.tool(&["cachegrind-runner"], Some("cachegrind-runner"));
     let dinero = ctx.tool(&["dineroIV"], None);
-    let python = ctx.tool(&["python3"], None);
 
     let pred_dir = ctx.work_dir.join("predictions");
     let d4_dir = ctx.work_dir.join("dinero");
@@ -1352,7 +1171,6 @@ fn run_associativity(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String
     fs::create_dir_all(d4_dir.join("build"))?;
     fs::create_dir_all(cg_dir.join("items"))?;
 
-    let csv_lock = Mutex::new(());
     let sets_grid = set_counts_for(ctx.mode);
 
     // Stage 1: Smith conversion via assoc-conv
@@ -1365,15 +1183,8 @@ fn run_associativity(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String
             let out = pred_dir.join(suite).join(format!("{kernel}-a{assoc}.json"));
 
             // Skip O(n^2) full-curve conversion for >200k turning points (matching 10-convert.sh)
-            if let Ok(text) = fs::read_to_string(&fa_path)
-                && let Ok(doc) = serde_json::from_str::<Value>(&text)
-                && let Some(n) = doc
-                    .get("miss_ratio_curve")
-                    .and_then(|c| c.get("turning_points"))
-                    .and_then(Value::as_array)
-                    .map(Vec::len)
-                && n > ASSOC_CONV_MAX_POINTS
-            {
+            let n = load_model(&fa_path)?.turning_points.len();
+            if n > ASSOC_CONV_MAX_POINTS {
                 return Ok(ItemOutput::with_note(
                     None,
                     format!("skipped O(n^2) assoc-conv ({n} pts > {ASSOC_CONV_MAX_POINTS}); evaluated via Smith formula"),
@@ -1394,7 +1205,7 @@ fn run_associativity(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String
             fs::rename(&tmp, &out)?;
             Ok(ItemOutput::ok(Some(out)))
         },
-        |_item, _done, _total| {},
+        |_item| {},
     )?;
 
     // Stage 2: hashed Dinero IV
@@ -1407,42 +1218,9 @@ fn run_associativity(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String
         |item_key| {
             let (suite, kernel, assoc, _) = parse_assoc_item(item_key)?;
             let input = kernel_mlir_path(&ctx.env.repo_root, suite, kernel);
-            let exe = d4_dir.join("build").join(format!("{suite}-{kernel}-hashed"));
-            let cxx = d4_dir
-                .join("build")
-                .join(format!("{suite}-{kernel}-hashed.cxx"));
-
-            {
-                let lock = ctx.build_lock(&format!("assoc-d4-{suite}-{kernel}"));
-                let _guard = lock
-                    .lock()
-                    .map_err(|_| anyhow!("build mutex poisoned for {suite}/{kernel}"))?;
-                if !exe.exists() {
-                    let mut cmd = Command::new(&runner);
-                    cmd.args(["-i"])
-                        .arg(&input)
-                        .args([
-                            "-B",
-                            &BLOCK_BYTES.to_string(),
-                            "-C",
-                            &MAX_CACHE_BYTES.to_string(),
-                            "-b",
-                            &BLOCK_BYTES.to_string(),
-                            "-c",
-                            &LL_BYTES.to_string(),
-                            "-a",
-                            &LL_ASSOC.to_string(),
-                            "--row-align",
-                            &ROW_ALIGN.to_string(),
-                            "--hash",
-                            "--emit-trace-program",
-                        ])
-                        .arg(&exe)
-                        .args(["--dump-program"])
-                        .arg(&cxx);
-                    ctx.run_checked(&mut cmd, &format!("emit hashed generator {suite}/{kernel}"))?;
-                }
-            }
+            let program = format!("{suite}-{kernel}-hashed");
+            let exe = d4_dir.join("build").join(&program);
+            ctx.once(&program, || ctx.build_trace_program(&input, &exe, &["--hash"]))?;
 
             let mut rows = BTreeMap::<usize, String>::new();
             for &sets in &rev_sets {
@@ -1468,20 +1246,15 @@ fn run_associativity(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String
             atomic_write_string(&item_csv, &content)?;
             Ok(ItemOutput::ok(Some(item_csv)))
         },
-        |item, done, total| {
-            if let Ok((suite, _, assoc, _)) = parse_assoc_item(item)
-                && let Ok(_g) = csv_lock.lock()
-            {
-                let _ = assemble_assoc_csv(&d4_dir.join("build"), &d4_dir, suite, assoc, "", ctx.mode);
+        |item| {
+            if let Ok((suite, _, assoc, _)) = parse_assoc_item(item) {
+                let items = d4_dir.join("build");
+                update_live(assemble_assoc_csv(&items, &d4_dir, suite, assoc, "", ctx.mode));
             }
-            ctx.emit_live_partial(&format!(
-                "Associativity Dinero IV: {done}/{total} (kernel, A) done"
-            ));
         },
     )?;
 
     // Stage 3: Cachegrind cross-check
-    let cg_rayon = ctx.cfg.rayon_threads.max(ctx.cfg.sim_jobs).max(1);
     ctx.run_stage(
         &specs[2],
         1,
@@ -1503,26 +1276,9 @@ fn run_associativity(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String
                 .join(format!("{suite}-{kernel}-a{assoc}{tag}.csv"));
             let _ = fs::remove_file(&item_db);
 
-            let mut cmd = Command::new(&runner);
-            cmd.env("RAYON_NUM_THREADS", cg_rayon.to_string())
-                .args(["-i"])
-                .arg(&input)
-                .args([
-                    "-B",
-                    &BLOCK_BYTES.to_string(),
-                    "-A",
-                    &assoc.to_string(),
-                    "-C",
-                    &max_c.to_string(),
-                    "-b",
-                    &BLOCK_BYTES.to_string(),
-                    "-c",
-                    &LL_BYTES.to_string(),
-                    "-a",
-                    &LL_ASSOC.to_string(),
-                    "--row-align",
-                    &ROW_ALIGN.to_string(),
-                ]);
+            let mut cmd = ctx.simulator(&input, max_c);
+            cmd.env("RAYON_NUM_THREADS", ctx.cfg.sim_jobs.max(1).to_string())
+                .args(["-A", &assoc.to_string()]);
             if !modulo {
                 cmd.arg("--hash");
             }
@@ -1532,90 +1288,58 @@ fn run_associativity(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String
             export_assoc_cachegrind_db(&item_db, &item_csv, suite, assoc)?;
             Ok(ItemOutput::ok(Some(item_csv)))
         },
-        |item, done, total| {
-            if let Ok((suite, _, assoc, modulo)) = parse_assoc_item(item)
-                && let Ok(_g) = csv_lock.lock()
-            {
+        |item| {
+            if let Ok((suite, _, assoc, modulo)) = parse_assoc_item(item) {
                 let tag = if modulo { "-modulo" } else { "" };
-                let _ = assemble_assoc_csv(&cg_dir.join("items"), &cg_dir, suite, assoc, tag, ctx.mode);
+                let items = cg_dir.join("items");
+                update_live(assemble_assoc_csv(&items, &cg_dir, suite, assoc, tag, ctx.mode));
             }
-            ctx.emit_live_partial(&format!(
-                "Associativity Cachegrind: {done}/{total} cross-checks done"
-            ));
         },
     )?;
 
-    // Ensure all suite-assoc CSVs exist even on cached recovery
+    // Assemble the files also when every item came from a checkpoint.
     for suite in ["einsum", "polybench"] {
-        for &a in assocs_for(ctx.mode) {
-            let _ = assemble_assoc_csv(&d4_dir.join("build"), &d4_dir, suite, a, "", ctx.mode);
-            let _ = assemble_assoc_csv(&cg_dir.join("items"), &cg_dir, suite, a, "", ctx.mode);
+        for &assoc in assocs_for(ctx.mode) {
+            assemble_assoc_csv(&d4_dir.join("build"), &d4_dir, suite, assoc, "", ctx.mode)?;
+            assemble_assoc_csv(&cg_dir.join("items"), &cg_dir, suite, assoc, "", ctx.mode)?;
         }
         if ctx.mode == RunMode::Full {
-            for a in [4usize, 12usize] {
-                let _ = assemble_assoc_csv(
-                    &cg_dir.join("items"),
-                    &cg_dir,
-                    suite,
-                    a,
-                    "-modulo",
-                    ctx.mode,
-                );
+            for assoc in [4, 12] {
+                let items = cg_dir.join("items");
+                assemble_assoc_csv(&items, &cg_dir, suite, assoc, "-modulo", ctx.mode)?;
             }
         }
     }
 
     // Stage 4: summarize & plot
-    let scripts_dir = ctx
-        .env
-        .repo_root
-        .join("new-data")
-        .join("associativity")
-        .join("scripts");
     ctx.run_stage(
-        &specs[3],
+        find_stage(specs, SUMMARY_STAGE)?,
         1,
-        |item_key| match item_key {
-            "summarize" => {
-                let mut cmd = Command::new(&python);
-                cmd.arg(scripts_dir.join("40-summarize.py"))
-                    .env("ASSOC_OUT", ctx.work_dir)
-                    .env("FA_PREDS_DIR", ctx.fa_predictions_root());
-                if let Err(err) = ctx.run_checked(&mut cmd, "assoc 40-summarize.py") {
-                    if is_canceled_error(&err) {
-                        return Err(err);
+        |item_key| {
+            let predictions = ctx.fa_predictions_root();
+            let variables = [
+                ("ASSOC_OUT", ctx.work_dir.as_os_str()),
+                ("FA_PREDS_DIR", predictions.as_os_str()),
+            ];
+            match item_key {
+                "summarize" => {
+                    for (suite, kernel) in kernels_for(DatasetId::Associativity, ctx.mode) {
+                        ctx.ensure_fa_prediction(&suite, &kernel)?;
                     }
-                    ctx.log(
-                        LogLevel::Warn,
-                        format!("assoc 40-summarize.py fallback triggered: {err:#}"),
-                    );
-                    write_assoc_fallback_points(ctx)?;
+                    let tables = ctx.work_dir.join("tables");
+                    ctx.run_script("associativity/scripts/40-summarize.py", &tables, &variables)?;
+                    Ok(ItemOutput::ok(Some(tables.join("points.csv"))))
                 }
-                Ok(ItemOutput::ok(Some(
-                    ctx.work_dir.join("tables").join("points.csv"),
-                )))
-            }
-            "plot" => {
-                let fig_dir = ctx.work_dir.join("figures");
-                fs::create_dir_all(&fig_dir)?;
-                let mut cmd = Command::new(&python);
-                cmd.arg(scripts_dir.join("50-plot.py"))
-                    .env("ASSOC_OUT", ctx.work_dir);
-                if let Err(err) = ctx.run_checked(&mut cmd, "assoc 50-plot.py") {
-                    if is_canceled_error(&err) {
-                        return Err(err);
-                    }
-                    ctx.log(
-                        LogLevel::Warn,
-                        format!("assoc 50-plot.py skipped ({err:#}); live TUI curves remain available."),
-                    );
+                "plot" => {
+                    let figures = ctx.work_dir.join("figures");
+                    ctx.run_script("associativity/scripts/50-plot.py", &figures, &variables)?;
+                    ctx.sync_plots();
+                    Ok(ItemOutput::ok(Some(ctx.first_figure()?)))
                 }
-                ctx.sync_plots();
-                Ok(ItemOutput::ok(Some(fig_dir)))
+                other => bail!("unknown associativity summarize_plot item `{other}`"),
             }
-            other => bail!("unknown assoc summarize_plot item `{other}`"),
         },
-        |_item, _done, _total| {},
+        |_item| {},
     )?;
 
     Ok(format!(
@@ -1661,65 +1385,15 @@ fn assemble_assoc_csv(
     tag: &str,
     mode: RunMode,
 ) -> Result<()> {
-    let mut buf =
-        String::from("suite,kernel,assoc,sets,cache_bytes,misses,total_access,wall_seconds\n");
-    for (s, kernel) in kernels_for(DatasetId::Associativity, mode) {
-        if s != suite {
-            continue;
-        }
-        let p = items_dir.join(format!("{suite}-{kernel}-a{assoc}{tag}.csv"));
-        if let Ok(text) = fs::read_to_string(&p) {
-            buf.push_str(&text);
-        }
-    }
-    atomic_write_string(&out_dir.join(format!("{suite}-a{assoc}{tag}.csv")), &buf)
-}
-
-fn write_assoc_fallback_points(ctx: &RunContext<'_>) -> Result<()> {
-    use crate::datasets::metrics::MrcModel;
-    let tables = ctx.work_dir.join("tables");
-    fs::create_dir_all(&tables)?;
-    let mut buf = String::from(
-        "suite,kernel,assoc,sets,cache_bytes,predicted,fa_predicted,dinero,error_pp,fa_error_pp\n",
-    );
-    for (suite, kernel) in kernels_for(DatasetId::Associativity, ctx.mode) {
-        let fa_path = ctx.fa_prediction_path(&suite, &kernel);
-        let Some(fa) = MrcModel::load(&fa_path) else {
-            continue;
-        };
-        for &a in assocs_for(ctx.mode) {
-            let d4_path = ctx.work_dir.join("dinero").join(format!("{suite}-a{a}.csv"));
-            let mut d4_map = HashMap::<usize, f64>::new();
-            if let Ok(mut rdr) = csv::Reader::from_path(&d4_path) {
-                for rec in rdr.records().flatten() {
-                    if rec.get(1) == Some(kernel.as_str())
-                        && let (Some(s), Some(m), Some(t)) = (
-                            rec.get(3).and_then(|v| v.parse::<usize>().ok()),
-                            rec.get(5).and_then(|v| v.parse::<f64>().ok()),
-                            rec.get(6).and_then(|v| v.parse::<f64>().ok()),
-                        )
-                        && t > 0.0
-                    {
-                        d4_map.insert(s, m / t);
-                    }
-                }
-            }
-            for &sets in set_counts_for(ctx.mode) {
-                let cap = (a * sets) as u64 * BLOCK_BYTES;
-                let pred = smith_assoc_miss_ratio(&fa.turning_points, &fa.miss_ratio, a, sets)
-                    .max(fa.cold_floor);
-                let fa_pred = fa.ratio(cap, true);
-                if let Some(&sim) = d4_map.get(&sets) {
-                    buf.push_str(&format!(
-                        "{suite},{kernel},{a},{sets},{cap},{pred:.6},{fa_pred:.6},{sim:.6},{:.6},{:.6}\n",
-                        100.0 * (pred - sim).abs(),
-                        100.0 * (fa_pred - sim).abs()
-                    ));
-                }
-            }
-        }
-    }
-    atomic_write_string(&tables.join("points.csv"), &buf)
+    let parts = kernels_for(DatasetId::Associativity, mode)
+        .into_iter()
+        .filter(|(s, _)| s == suite)
+        .map(|(_, kernel)| items_dir.join(format!("{suite}-{kernel}-a{assoc}{tag}.csv")));
+    join_rows(
+        &out_dir.join(format!("{suite}-a{assoc}{tag}.csv")),
+        "suite,kernel,assoc,sets,cache_bytes,misses,total_access,wall_seconds",
+        parts,
+    )
 }
 
 // ============================================================================
@@ -1727,11 +1401,8 @@ fn write_assoc_fallback_points(ctx: &RunContext<'_>) -> Result<()> {
 // ============================================================================
 
 fn run_cost(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String> {
-    let analyzer = ctx.tool(&["analyzer"], Some("analyzer"));
-    let runner = ctx.tool(&["cachegrind-runner"], Some("cachegrind-runner"));
     let mrc_bin = ctx.tool(&["mrc"], Some("mrc"));
     let dinero = ctx.tool(&["dineroIV"], None);
-    let python = ctx.tool(&["python3"], None);
 
     let results_dir = ctx.work_dir.join("results");
     let items_dir = results_dir.join("items");
@@ -1740,10 +1411,10 @@ fn run_cost(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String> {
     fs::create_dir_all(&items_dir)?;
     fs::create_dir_all(&kernels_dir)?;
     fs::create_dir_all(&build_dir)?;
-    let _ = atomic_write_string(
+    atomic_write_string(
         &results_dir.join("machine.txt"),
         &format!("{}\n", ctx.env.cpu_model),
-    );
+    )?;
 
     let repeats = cost_mrc_repeats(ctx.mode);
 
@@ -1757,26 +1428,16 @@ fn run_cost(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String> {
             let json_bytes = fs::metadata(&pred_json)
                 .with_context(|| format!("missing FA prediction {}", pred_json.display()))?
                 .len();
-            let doc: Value = serde_json::from_str(&fs::read_to_string(&pred_json)?)?;
-            let n_pts = doc
-                .get("miss_ratio_curve")
-                .and_then(|c| c.get("turning_points"))
-                .and_then(Value::as_array)
-                .map(Vec::len)
-                .unwrap_or(0);
+            let model = load_model(&pred_json)?;
+            let n_pts = model.turning_points.len();
 
             let mut times_ms = Vec::with_capacity(repeats);
             for _ in 0..repeats {
-                if ctx.is_canceled() {
-                    return Err(CanceledError("mrc latency benchmark".to_string()).into());
-                }
-                let t0 = Instant::now();
                 let mut cmd = Command::new(&mrc_bin);
                 cmd.args(["-i"])
                     .arg(&pred_json)
                     .args(["-c", "32768", "-b", &BLOCK_BYTES.to_string()]);
-                ctx.run_checked(&mut cmd, &format!("mrc {item_key}"))?;
-                times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                times_ms.push(1000.0 * ctx.run_symbolica(&mut cmd, &format!("mrc {item_key}"))?);
             }
             times_ms.sort_by(|a, b| a.total_cmp(b));
             let min_ms = times_ms.first().copied().unwrap_or(0.0);
@@ -1790,16 +1451,16 @@ fn run_cost(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String> {
                     "{suite},{kernel},{n_pts},{json_bytes},{median_ms:.4},{min_ms:.4},{max_ms:.4},{repeats}\n"
                 ),
             )?;
+            let nanoseconds = query_nanoseconds(&model, &cachegrind_sizes(ctx.mode));
+            atomic_write_string(
+                &items_dir.join(format!("query-{suite}-{kernel}.csv")),
+                &format!("{suite},{kernel},{nanoseconds:.2}\n"),
+            )?;
             Ok(ItemOutput::ok(Some(item_csv)))
         },
-        |_item, done, total| {
-            let _ = assemble_cost_pred_csv(&items_dir, &results_dir, ctx.mode);
-            ctx.emit_live_partial(&format!(
-                "Cost prediction latency: {done}/{total} kernels benchmarked"
-            ));
-        },
+        |_item| update_live(assemble_cost_pred_csv(&items_dir, &results_dir, ctx.mode)),
     )?;
-    let _ = assemble_cost_pred_csv(&items_dir, &results_dir, ctx.mode);
+    assemble_cost_pred_csv(&items_dir, &results_dir, ctx.mode)?;
 
     // Stage 2: problem-size scaling (single-threaded for uncontended timing)
     const SCALE_CACHE: u64 = 32_768;
@@ -1817,101 +1478,34 @@ fn run_cost(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String> {
 
             // (a) analyzer
             let out_json = build_dir.join(format!("{kernel}-{n}.json"));
-            let t0 = Instant::now();
-            let mut a_cmd = Command::new(&analyzer);
-            ctx.apply_symbolica_env(&mut a_cmd);
-            a_cmd
-                .args(["-i"])
-                .arg(&mlir_path)
-                .args(["--json", "-o"])
-                .arg(&out_json)
-                .args([
-                    "barvinok",
-                    &format!("--block-size={ELEMENTS_PER_BLOCK}"),
-                    "--barvinok-arg=--approximation-method=scale",
-                    "--infinite-repeat",
-                ]);
-            ctx.run_checked(&mut a_cmd, &format!("cost analyzer {item_key}"))?;
-            let a_secs = t0.elapsed().as_secs_f64();
+            let label = format!("cost analyzer {item_key}");
+            let a_secs = ctx.derive(&mlir_path, &out_json, DerivationPath::Serial, &[], &label)?;
 
-            let doc: Value = serde_json::from_str(&fs::read_to_string(&out_json)?)?;
-            let accesses = doc
-                .get("total_count")
-                .and_then(|v| {
-                    v.as_u64().or_else(|| {
-                        v.as_str()
-                            .and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok())
-                    })
-                })
-                .unwrap_or(0);
+            let accesses = load_model(&out_json)?.total_access;
 
             // (b) cachegrind (1 point at 32 KiB)
             let cg_db = build_dir.join(format!("{kernel}-{n}.db"));
             let _ = fs::remove_file(&cg_db);
             let t0 = Instant::now();
-            let mut cg_cmd = Command::new(&runner);
+            let mut cg_cmd = ctx.simulator(&mlir_path, SCALE_CACHE);
             cg_cmd
                 .env("RAYON_NUM_THREADS", "1")
-                .args(["-i"])
-                .arg(&mlir_path)
-                .args([
-                    "-B",
-                    &BLOCK_BYTES.to_string(),
-                    "-C",
-                    &SCALE_CACHE.to_string(),
-                    "-b",
-                    &BLOCK_BYTES.to_string(),
-                    "-c",
-                    &LL_BYTES.to_string(),
-                    "-a",
-                    &LL_ASSOC.to_string(),
-                    "--row-align",
-                    &ROW_ALIGN.to_string(),
-                    "--cache-sizes",
-                    &SCALE_CACHE.to_string(),
-                    "--no-cooldown",
-                    "-d",
-                ])
+                .args(["--cache-sizes", &SCALE_CACHE.to_string(), "--no-cooldown", "-d"])
                 .arg(&cg_db);
             ctx.run_checked(&mut cg_cmd, &format!("cost cachegrind {item_key}"))?;
             let cg_secs = t0.elapsed().as_secs_f64();
 
             // (c) trace generation + dinero (1 point at 32 KiB)
             let trace_exe = build_dir.join(format!("{kernel}-{n}-trace"));
-            let mut emit_cmd = Command::new(&runner);
-            emit_cmd
-                .args(["-i"])
-                .arg(&mlir_path)
-                .args([
-                    "-B",
-                    &BLOCK_BYTES.to_string(),
-                    "-C",
-                    &SCALE_CACHE.to_string(),
-                    "-b",
-                    &BLOCK_BYTES.to_string(),
-                    "-c",
-                    &LL_BYTES.to_string(),
-                    "-a",
-                    &LL_ASSOC.to_string(),
-                    "--row-align",
-                    &ROW_ALIGN.to_string(),
-                    "--emit-trace-program",
-                ])
-                .arg(&trace_exe);
-            ctx.run_checked(&mut emit_cmd, &format!("cost emit trace {item_key}"))?;
+            ctx.build_trace_program(&mlir_path, &trace_exe, &[])?;
 
             let t0 = Instant::now();
             let mut tr_cmd = Command::new(&trace_exe);
+            // The largest trace is about 34 GB, so it must not be collected in memory.
             let tr_out = ctx
                 .cancel
-                .run_output(&mut tr_cmd, &format!("cost trace {item_key}"))?;
-            if !tr_out.status.success() {
-                bail!(
-                    "trace binary {} exited with {:?}",
-                    trace_exe.display(),
-                    tr_out.status.code()
-                );
-            }
+                .run_discarding_stdout(&mut tr_cmd, &format!("cost trace {item_key}"))?;
+            check_success(&tr_out, &trace_label(&trace_exe))?;
             let tr_secs = t0.elapsed().as_secs_f64();
 
             let (_, _, d4_secs) = run_dinero_pipe(
@@ -1930,93 +1524,127 @@ fn run_cost(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String> {
             )?;
             Ok(ItemOutput::ok(Some(item_csv)))
         },
-        |_item, done, total| {
-            let _ = assemble_cost_scaling_csv(&items_dir, &results_dir, ctx.mode);
-            ctx.emit_live_partial(&format!(
-                "Cost size-scaling: {done}/{total} problem sizes measured"
-            ));
-        },
+        |_item| update_live(assemble_cost_scaling_csv(&items_dir, &results_dir, ctx.mode)),
     )?;
-    let _ = assemble_cost_scaling_csv(&items_dir, &results_dir, ctx.mode);
+    assemble_cost_scaling_csv(&items_dir, &results_dir, ctx.mode)?;
 
     // Stage 3: symbolic gemm derivation
+    let sym_dir = ctx.env.repo_root.join("analyzer/misc/polybench/symbolic");
     ctx.run_stage(
         &specs[2],
         1,
         |_item_key| {
-            let sym_dir = ctx
-                .env
-                .repo_root
-                .join("analyzer")
-                .join("misc")
-                .join("polybench")
-                .join("symbolic");
-            let sym_mlir = sym_dir.join("sym_gemm.mlir");
-            let bounds = read_symbolic_lowerbounds(&sym_dir.join("command.txt"), "gemm");
-            let out_json = build_dir.join("sym_gemm.json");
-            let t0 = Instant::now();
-            let mut cmd = Command::new(&analyzer);
-            ctx.apply_symbolica_env(&mut cmd);
-            cmd.args(["-i"])
-                .arg(&sym_mlir)
-                .args(["--json", "-o"])
-                .arg(&out_json)
-                .args(["barvinok", &format!("--block-size={ELEMENTS_PER_BLOCK}")]);
-            for b in bounds {
-                cmd.arg(format!("--symbol-lowerbound={b}"));
-            }
-            cmd.args([
-                "--barvinok-arg=--approximation-method=scale",
-                "--infinite-repeat",
-            ]);
-            ctx.run_checked(&mut cmd, "symbolic gemm derivation")?;
-            let wall = t0.elapsed().as_secs_f64();
+            let bounds = read_symbolic_lowerbounds(&sym_dir.join("command.txt"), "gemm")?;
+            let wall = ctx.derive(
+                &sym_dir.join("sym_gemm.mlir"),
+                &build_dir.join("sym_gemm.json"),
+                DerivationPath::Serial,
+                &bounds,
+                "symbolic gemm derivation",
+            )?;
             let sym_csv = results_dir.join("symbolic-time.csv");
             atomic_write_string(&sym_csv, &format!("kernel,symbolic_seconds\ngemm,{wall:.3}\n"))?;
             Ok(ItemOutput::ok(Some(sym_csv)))
         },
-        |_item, _done, _total| {
-            ctx.emit_live_partial("Cost symbolic derivation finished");
-        },
+        |_item| {},
     )?;
 
-    // Stage 4: summarize & plot
-    let cost_script = ctx
-        .env
-        .repo_root
-        .join("new-data")
-        .join("cost")
-        .join("scripts")
-        .join("30-summarize.py");
+    // Stage 4: symbolic derivation and instantiation of each PolyBench kernel on all threads
+    let symbolic_spec = find_stage(specs, "symbolic_polybench")?;
+    let assemble_symbolic = || {
+        assemble_item_rows(
+            &symbolic_spec.items,
+            &items_dir,
+            "symbolic",
+            "kernel,derivation_seconds,instantiation_seconds,assoc_seconds",
+            &results_dir.join("symbolic-polybench.csv"),
+        )
+    };
     ctx.run_stage(
-        &specs[3],
+        symbolic_spec,
+        1,
+        |kernel| {
+            let bounds = read_symbolic_lowerbounds(&sym_dir.join("command.txt"), kernel)?;
+            let model = build_dir.join(format!("symbolic-{kernel}.json"));
+            let derivation = ctx.derive(
+                &sym_dir.join(format!("sym_{kernel}.mlir")),
+                &model,
+                DerivationPath::Parallel,
+                &bounds,
+                &format!("symbolic derivation {kernel}"),
+            )?;
+            let symbols = symbol_bindings(&model, &bounds)?;
+            let instantiate = |assoc: &str| {
+                let mut cmd = Command::new(&mrc_bin);
+                cmd.arg("-i")
+                    .arg(&model)
+                    .args(&symbols)
+                    .args(["-c", "262144", "-b", &BLOCK_BYTES.to_string(), "-a", assoc]);
+                ctx.run_symbolica(&mut cmd, &format!("mrc {kernel}, {assoc}-way"))
+            };
+            let (full, assoc) = (instantiate("1")?, instantiate("12")?);
+            let item_csv = items_dir.join(format!("symbolic-{kernel}.csv"));
+            atomic_write_string(
+                &item_csv,
+                &format!("{kernel},{derivation:.3},{full:.5},{assoc:.5}\n"),
+            )?;
+            Ok(ItemOutput::ok(Some(item_csv)))
+        },
+        |_item| update_live(assemble_symbolic()),
+    )?;
+    assemble_symbolic()?;
+
+    // Stage 5: derivation time of the additional PolyBench kernels on all threads
+    let additional_spec = find_stage(specs, "additional_derivation")?;
+    let assemble_additional = || {
+        assemble_item_rows(
+            &additional_spec.items,
+            &items_dir,
+            "additional",
+            "kernel,seconds",
+            &results_dir.join("additional-derivation.csv"),
+        )
+    };
+    ctx.run_stage(
+        additional_spec,
+        1,
+        |kernel| {
+            let seconds = ctx.derive(
+                &kernel_mlir_path(&ctx.env.repo_root, ADDITIONAL_SUITE, kernel),
+                &build_dir.join(format!("additional-{kernel}.json")),
+                DerivationPath::Parallel,
+                &[],
+                &format!("parallel derivation {kernel}"),
+            )?;
+            let item_csv = items_dir.join(format!("additional-{kernel}.csv"));
+            atomic_write_string(&item_csv, &format!("{kernel},{seconds:.3}\n"))?;
+            Ok(ItemOutput::ok(Some(item_csv)))
+        },
+        |_item| update_live(assemble_additional()),
+    )?;
+    assemble_additional()?;
+
+    // Stage 6: summarize & plot
+    ctx.run_stage(
+        find_stage(specs, SUMMARY_STAGE)?,
         1,
         |_item_key| {
-            let fa_timing = ctx
-                .env
-                .work_dir
-                .join(ctx.mode.as_str())
-                .join(DatasetId::FaAccuracy.as_str())
-                .join("predictions")
-                .join("timing.csv");
-            let mut cmd = Command::new(&python);
-            cmd.arg(&cost_script).env("COST_OUT", ctx.work_dir);
-            if fa_timing.exists() {
-                cmd.env("FA_TIMING_CSV", &fa_timing);
+            for (suite, kernel) in kernels_for(DatasetId::Cost, ctx.mode) {
+                ctx.ensure_fa_prediction(&suite, &kernel)?;
             }
-            if let Err(err) = ctx.run_checked(&mut cmd, "cost 30-summarize.py") {
-                if is_canceled_error(&err) {
-                    return Err(err);
-                }
-                ctx.log(
-                    LogLevel::Warn,
-                    format!("cost 30-summarize.py skipped ({err:#}); CSV tables & live TUI curves remain available."),
-                );
-            }
+            let fa_timing = ctx.assemble_fa_timing()?;
+            ctx.run_script(
+                "cost/scripts/30-summarize.py",
+                &ctx.work_dir.join("figures"),
+                &[
+                    ("COST_OUT", ctx.work_dir.as_os_str()),
+                    ("FA_TIMING_CSV", fa_timing.as_os_str()),
+                ],
+            )?;
             ctx.sync_plots();
-            Ok(ItemOutput::ok(Some(ctx.work_dir.join("figures"))))
+            Ok(ItemOutput::ok(Some(ctx.first_figure()?)))
         },
-        |_item, _done, _total| {},
+        |_item| {},
     )?;
 
     Ok(format!("Cost & Scaling [{}] completed", ctx.mode.as_str()))
@@ -2076,49 +1704,106 @@ fn generate_scaling_mlir(
     Ok(out_path)
 }
 
-fn read_symbolic_lowerbounds(command_txt: &Path, kernel: &str) -> Vec<String> {
-    if let Ok(text) = fs::read_to_string(command_txt) {
-        for line in text.lines() {
-            let mut parts = line.split_whitespace();
-            if parts.next() == Some(kernel) {
-                let vals: Vec<String> = parts.map(ToString::to_string).collect();
-                if !vals.is_empty() {
-                    return vals;
-                }
+/// Lower bounds of the size parameters of `kernel`, from the list that the paper uses.
+fn read_symbolic_lowerbounds(command_txt: &Path, kernel: &str) -> Result<Vec<u64>> {
+    let text = fs::read_to_string(command_txt)
+        .with_context(|| format!("failed to read {}", command_txt.display()))?;
+    let line = text
+        .lines()
+        .find(|line| line.split_whitespace().next() == Some(kernel))
+        .ok_or_else(|| anyhow!("{} has no entry for {kernel}", command_txt.display()))?;
+    line.split_whitespace()
+        .skip(1)
+        .map(|v| v.parse().with_context(|| format!("invalid lower bound `{v}` for {kernel}")))
+        .collect()
+}
+
+/// `--symbol` options that instantiate a symbolic model at its lower bounds. A zero bound is a
+/// filter width, which must stay below the image size, and becomes 16. A parameter without a
+/// bound becomes 256.
+fn symbol_bindings(model: &Path, bounds: &[u64]) -> Result<Vec<String>> {
+    let doc: Value = serde_json::from_str(&fs::read_to_string(model)?)?;
+    let params = doc["symbolic"]["params"]
+        .as_array()
+        .ok_or_else(|| anyhow!("{} has no symbolic model", model.display()))?;
+    Ok(params
+        .iter()
+        .filter_map(Value::as_str)
+        .enumerate()
+        .map(|(i, name)| {
+            let value = match bounds.get(i) {
+                Some(0) => 16,
+                Some(&bound) => bound,
+                None => 256,
+            };
+            format!("--symbol={name}={value}")
+        })
+        .collect())
+}
+
+/// Join the one-line files `<prefix>-<item>.csv` of the finished items.
+fn assemble_item_rows(
+    items: &[String],
+    items_dir: &Path,
+    prefix: &str,
+    header: &str,
+    dest: &Path,
+) -> Result<()> {
+    let parts = items.iter().map(|item| items_dir.join(format!("{prefix}-{item}.csv")));
+    join_rows(dest, header, parts)
+}
+
+/// Mean time of one warm query of a loaded curve.
+fn query_nanoseconds(model: &MrcModel, capacities: &[u64]) -> f64 {
+    const ROUNDS: usize = 20_000;
+    let evaluate = |rounds: usize| {
+        for _ in 0..rounds {
+            for &bytes in capacities {
+                std::hint::black_box(model.ratio(std::hint::black_box(bytes), true));
             }
         }
-    }
-    vec!["256".to_string(), "256".to_string(), "256".to_string()]
+    };
+    evaluate(ROUNDS / 10);
+    let start = Instant::now();
+    evaluate(ROUNDS);
+    start.elapsed().as_nanos() as f64 / (ROUNDS * capacities.len()) as f64
 }
 
 fn assemble_cost_pred_csv(items_dir: &Path, results_dir: &Path, mode: RunMode) -> Result<()> {
-    let mut buf = String::from(
-        "suite,kernel,turning_points,json_bytes,median_ms,min_ms,max_ms,repeats\n",
-    );
-    for (suite, kernel) in kernels_for(DatasetId::Cost, mode) {
-        let p = items_dir.join(format!("pred-{suite}-{kernel}.csv"));
-        if let Ok(line) = fs::read_to_string(&p) {
-            buf.push_str(&line);
-        }
-    }
-    atomic_write_string(&results_dir.join("prediction-time.csv"), &buf)
+    let kernels: Vec<String> = kernels_for(DatasetId::Cost, mode)
+        .into_iter()
+        .map(|(suite, kernel)| format!("{suite}-{kernel}"))
+        .collect();
+    assemble_item_rows(
+        &kernels,
+        items_dir,
+        "pred",
+        "suite,kernel,turning_points,json_bytes,median_ms,min_ms,max_ms,repeats",
+        &results_dir.join("prediction-time.csv"),
+    )?;
+    assemble_item_rows(
+        &kernels,
+        items_dir,
+        "query",
+        "suite,kernel,nanoseconds",
+        &results_dir.join("query-latency.csv"),
+    )
 }
 
 fn assemble_cost_scaling_csv(items_dir: &Path, results_dir: &Path, mode: RunMode) -> Result<()> {
-    let mut buf = String::from(
-        "kernel,n,accesses,analyzer_seconds,cachegrind_seconds,trace_seconds,dinero_seconds\n",
-    );
-    for &n in crate::datasets::catalog::cost_gemm_sizes(mode) {
-        if let Ok(line) = fs::read_to_string(items_dir.join(format!("scale-gemm-{n}.csv"))) {
-            buf.push_str(&line);
-        }
-    }
-    for &n in crate::datasets::catalog::cost_jacobi_sizes(mode) {
-        if let Ok(line) = fs::read_to_string(items_dir.join(format!("scale-jacobi_2d-{n}.csv"))) {
-            buf.push_str(&line);
-        }
-    }
-    atomic_write_string(&results_dir.join("size-scaling.csv"), &buf)
+    let sizes = |kernel: &'static str, sizes: &'static [usize]| {
+        sizes.iter().map(move |n| format!("{kernel}-{n}"))
+    };
+    let items: Vec<String> = sizes("gemm", cost_gemm_sizes(mode))
+        .chain(sizes("jacobi_2d", cost_jacobi_sizes(mode)))
+        .collect();
+    assemble_item_rows(
+        &items,
+        items_dir,
+        "scale",
+        "kernel,n,accesses,analyzer_seconds,cachegrind_seconds,trace_seconds,dinero_seconds",
+        &results_dir.join("size-scaling.csv"),
+    )
 }
 
 // ============================================================================
@@ -2137,45 +1822,57 @@ fn parse_parallel_item(item: &str) -> Result<(&str, usize)> {
 
 fn run_parallel_hw(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String> {
     let analyzer = ctx.tool(&["analyzer"], Some("analyzer"));
-    let runner = ctx.tool(&["cachegrind-runner"], Some("cachegrind-runner"));
     let replay_bin = ctx.tool(&["psample-replay"], Some("psample-replay"));
-    let python = ctx.tool(&["python3"], None);
 
     let raw_dir = ctx.work_dir.join("raw");
     let traces_dir = ctx.work_dir.join("traces");
-    fs::create_dir_all(&raw_dir)?;
-    fs::create_dir_all(&traces_dir)?;
+    let output = |item: &str, kind: &str| -> Result<PathBuf> {
+        let (kernel, threads) = parse_parallel_item(item)?;
+        Ok(raw_dir.join(kernel).join(format!("{kernel}-T{threads}.{kind}.json")))
+    };
 
-    let threads_grid = parallel_threads_for(ctx.mode);
-    let lowest_t = threads_grid.first().copied().unwrap_or(2);
+    let usable_cpus = allowed_cpus()?.len();
+    let (threads, skipped): (Vec<usize>, Vec<usize>) = parallel_threads_for(ctx.mode)
+        .iter()
+        .partition(|t| **t <= usable_cpus && ctx.cfg.parallel_hw_threads.contains(t));
+    let runs = |item: &str| parse_parallel_item(item).is_ok_and(|(_, t)| threads.contains(&t));
+    let list = |numbers: &[usize]| {
+        numbers.iter().map(usize::to_string).collect::<Vec<_>>().join(",")
+    };
+    let skip_reason = format!(
+        "Not run with these numbers of threads: {}. This process may use {usable_cpus} CPUs, and the settings select these numbers of threads: {}.",
+        list(&skipped),
+        list(&ctx.cfg.parallel_hw_threads)
+    );
+    if threads.is_empty() {
+        ctx.log(LogLevel::Warn, &skip_reason);
+        for spec in specs {
+            ctx.skip_stage(spec, &skip_reason);
+        }
+        return Ok(format!("Parallel HW [{}] skipped", ctx.mode.as_str()));
+    }
 
-    // Stage 1: parallel symbolic model derivation
+    // Stage 1: the predicted curve of each configuration
+    let model = skip_items(ctx, find_stage(specs, "model")?, runs, &skip_reason);
     ctx.run_stage(
-        &specs[0],
-        ctx.cfg.analyzer_jobs.max(1),
+        &model,
+        stage_workers(ctx.dataset, &model.id, ctx.cfg),
         |item_key| {
             let (kernel, threads) = parse_parallel_item(item_key)?;
-            if !ctx.cfg.parallel_hw_threads.is_empty()
-                && !ctx.cfg.parallel_hw_threads.contains(&threads)
-            {
-                return Ok(ItemOutput::with_note(
-                    None,
-                    format!("skipped T={threads} (excluded by parallel_hw_threads config)"),
-                ));
-            }
             let mlir = parallel_kernel_mlir_path(&ctx.env.repo_root, kernel)
                 .ok_or_else(|| anyhow!("unknown parallel-hw kernel `{kernel}`"))?;
-            let out_dir = raw_dir.join(kernel);
-            fs::create_dir_all(&out_dir)?;
-            let out = out_dir.join(format!("{kernel}-T{threads}.model.json"));
+            let out = output(item_key, "model")?;
+            let tmp = out.with_extension("json.tmp");
+            fs::create_dir_all(raw_dir.join(kernel))?;
 
-            let t0 = Instant::now();
             let mut cmd = Command::new(&analyzer);
-            ctx.apply_symbolica_env(&mut cmd);
-            cmd.args(["--input"])
+            // The same derivation path as `DerivationPath::Serial`.
+            cmd.env("ANALYZER_SERIAL_RELATION", "1")
+                .arg("--input")
                 .arg(&mlir)
+                .args(["--json", "-o"])
+                .arg(&tmp)
                 .args([
-                    "--json",
                     "barvinok",
                     "--parallel-loop-depth",
                     "0",
@@ -2186,566 +1883,524 @@ fn run_parallel_hw(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String> 
                     "--dilation",
                     "hybrid",
                 ]);
-            let stdout = ctx.run_checked(&mut cmd, &format!("parallel model {item_key}"))?;
-            let wall = t0.elapsed().as_secs_f64();
-
-            let last_line = stdout
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .ok_or_else(|| anyhow!("analyzer produced empty stdout for {item_key}"))?;
-            let mut doc: Value = serde_json::from_str(last_line)
-                .with_context(|| format!("failed to parse parallel model JSON for {item_key}"))?;
-            if let Some(obj) = doc.as_object_mut() {
-                obj.insert("wall_seconds".to_string(), Value::from(wall));
-            }
-            atomic_write_string(&out, &serde_json::to_string(&doc)?)?;
+            ctx.run_symbolica(&mut cmd, &format!("analyzer {item_key}"))?;
+            check_curve(&tmp)?;
+            fs::rename(&tmp, &out)?;
             Ok(ItemOutput::ok(Some(out)))
         },
-        |_item, _done, _total| {},
+        |_item| {},
     )?;
 
-    // Stage 2: pinned pthread trace capture (strictly sequential for clean cycle timestamps)
+    // Stage 2: the exact curve of each configuration, one at a time. Another program next to the
+    // capture would change the order of the accesses, and the traces of one configuration can
+    // take 16 GiB.
+    let measure = skip_items(ctx, find_stage(specs, "measure")?, runs, &skip_reason);
     ctx.run_stage(
-        &specs[1],
+        &measure,
         1,
         |item_key| {
             let (kernel, threads) = parse_parallel_item(item_key)?;
-            if !ctx.cfg.parallel_hw_threads.is_empty()
-                && !ctx.cfg.parallel_hw_threads.contains(&threads)
-            {
-                return Ok(ItemOutput::with_note(
-                    None,
-                    format!("skipped T={threads} (excluded by parallel_hw_threads config)"),
-                ));
-            }
-            // If replay already completed for this item (and traces were pruned to save disk), skip cleanly!
-            let replay_done = ctx
-                .db
-                .lock()
-                .ok()
-                .and_then(|db| db.is_item_completed(ctx.dataset, ctx.mode, "replay", item_key).ok())
-                .unwrap_or(false);
-            if replay_done {
-                return Ok(ItemOutput::with_note(
-                    None,
-                    "already replayed & pruned",
-                ));
-            }
-
             let mlir = parallel_kernel_mlir_path(&ctx.env.repo_root, kernel)
                 .ok_or_else(|| anyhow!("unknown parallel-hw kernel `{kernel}`"))?;
-            let k_trace_dir = traces_dir.join(kernel);
-            fs::create_dir_all(&k_trace_dir)?;
-            let prefix = k_trace_dir.join(format!("{kernel}-T{threads}"));
-            let meta = k_trace_dir.join(format!("{kernel}-T{threads}.meta"));
-            let exe = k_trace_dir.join(format!("{kernel}-T{threads}.exe"));
-            let cxx = k_trace_dir.join(format!("{kernel}-T{threads}.cxx"));
+            let out = output(item_key, "hw")?;
+            let tmp = out.with_extension("json.tmp");
+            let dir = traces_dir.join(kernel);
+            fs::create_dir_all(raw_dir.join(kernel))?;
+            fs::create_dir_all(&dir)?;
 
-            if !exe.exists() {
-                let mut emit = Command::new(&runner);
-                emit.args(["-i"])
-                    .arg(&mlir)
-                    .args([
-                        "-B",
-                        &BLOCK_BYTES.to_string(),
-                        "-C",
-                        "128",
-                        "-b",
-                        &BLOCK_BYTES.to_string(),
-                        "-c",
-                        &LL_BYTES.to_string(),
-                        "-a",
-                        &LL_ASSOC.to_string(),
-                        "--row-align",
-                        &ROW_ALIGN.to_string(),
-                        "--threads",
-                        &threads.to_string(),
-                        "--chunk",
-                        "0",
-                        "--emit-parallel-trace-program",
-                    ])
-                    .arg(&exe)
-                    .args(["--dump-program"])
-                    .arg(&cxx);
-                ctx.run_checked(&mut emit, &format!("emit parallel trace program {item_key}"))?;
-            }
+            let name = format!("{kernel}-T{threads}");
+            let prefix = dir.join(&name);
+            let exe = dir.join(format!("{name}.exe"));
+            let mut emit = ctx.simulator(&mlir, MAX_CACHE_BYTES);
+            emit.args(["--threads", &threads.to_string(), "--chunk", "0"]);
+            ctx.compile_program(emit, "--emit-parallel-trace-program", &exe)?;
 
-            let seq_path = k_trace_dir.join(format!("{kernel}-T{lowest_t}.seq"));
-            let mut run_cmd = Command::new(&exe);
-            run_cmd.arg(&prefix);
-            if threads != lowest_t && seq_path.exists() {
-                run_cmd.arg("--no-seq");
-            }
-            ctx.run_checked(&mut run_cmd, &format!("capture hardware trace {item_key}"))?;
-            Ok(ItemOutput::ok(Some(meta)))
-        },
-        |_item, _done, _total| {},
-    )?;
-
-    // Stage 3: cycle-merged trace replay & large trace cleanup
-    let cleanup_lock = Mutex::new(());
-    ctx.run_stage(
-        &specs[2],
-        ctx.cfg.sim_jobs.max(1),
-        |item_key| {
-            let (kernel, threads) = parse_parallel_item(item_key)?;
-            if !ctx.cfg.parallel_hw_threads.is_empty()
-                && !ctx.cfg.parallel_hw_threads.contains(&threads)
-            {
-                return Ok(ItemOutput::with_note(
-                    None,
-                    format!("skipped T={threads} (excluded by parallel_hw_threads config)"),
-                ));
-            }
-            let mlir = parallel_kernel_mlir_path(&ctx.env.repo_root, kernel)
-                .ok_or_else(|| anyhow!("unknown parallel-hw kernel `{kernel}`"))?;
-            let k_trace_dir = traces_dir.join(kernel);
-            let prefix = k_trace_dir.join(format!("{kernel}-T{threads}"));
-            let meta = k_trace_dir.join(format!("{kernel}-T{threads}.meta"));
-            let seq = k_trace_dir.join(format!("{kernel}-T{lowest_t}.seq"));
-            let out_dir = raw_dir.join(kernel);
-            fs::create_dir_all(&out_dir)?;
-            let out = out_dir.join(format!("{kernel}-T{threads}.hw.json"));
-            let tmp = out_dir.join(format!("{kernel}-T{threads}.hw.json.tmp"));
-
-            let t0 = Instant::now();
-            let mut cmd = Command::new(&replay_bin);
-            cmd.args(["-i"])
-                .arg(&mlir)
-                .args(["--trace"])
-                .arg(&prefix)
-                .args(["--sequential-trace"])
-                .arg(&seq)
-                .args(["-o"])
-                .arg(&tmp);
-            ctx.run_checked(&mut cmd, &format!("psample-replay {item_key}"))?;
-            let wall = t0.elapsed().as_secs_f64();
-
-            let mut doc: Value = serde_json::from_str(&fs::read_to_string(&tmp)?)?;
-            if let Some(obj) = doc.as_object_mut() {
-                obj.insert("replay_wall_seconds".to_string(), Value::from(wall));
-                if let Ok(meta_text) = fs::read_to_string(&meta) {
-                    obj.insert("trace_meta".to_string(), Value::String(meta_text));
-                }
-            }
-            atomic_write_string(&out, &serde_json::to_string(&doc)?)?;
-            let _ = fs::remove_file(&tmp);
-
-            let mut note = None;
-            if !ctx.cfg.keep_large_traces {
-                let removed = prune_parallel_traces(
-                    &k_trace_dir,
-                    &raw_dir.join(kernel),
-                    kernel,
-                    threads,
-                    lowest_t,
-                    threads_grid,
-                    &cleanup_lock,
+            let traces = TraceFiles { dir: &dir, name: &name, keep: ctx.cfg.keep_large_traces };
+            traces.delete();
+            let cpus = place_threads(threads)?;
+            let mut capture = Command::new("taskset");
+            capture.args(["-c", &list(&cpus)]).arg(&exe).arg(&prefix);
+            ctx.run_checked(&mut capture, &format!("capture hardware trace {item_key}"))?;
+            let meta = fs::read_to_string(dir.join(format!("{name}.meta")))?;
+            let waited = capture_delay(&meta)?;
+            if waited > MAX_CAPTURE_DELAY {
+                ctx.log(
+                    LogLevel::Warn,
+                    format!(
+                        "Another program delayed a thread of {item_key} for {:.0} % of the run. This changes the order of the accesses, and the error of the prediction can be too large. For better results, stop the other programs and run `autolala-ae run parallel-hw --mode {} --reset`.",
+                        100.0 * waited,
+                        ctx.mode.as_str()
+                    ),
                 );
-                if removed > 0 {
-                    note = Some(format!("pruned {removed} trace files to save disk"));
-                }
             }
-            Ok(ItemOutput {
-                output_path: Some(out),
-                note,
-                exit_code: Some(0),
-            })
+
+            let start = Instant::now();
+            let mut replay = Command::new(&replay_bin);
+            replay.arg("-i").arg(&mlir).arg("--trace").arg(&prefix).arg("-o").arg(&tmp);
+            ctx.run_checked(&mut replay, &format!("psample-replay {item_key}"))?;
+            let seconds = start.elapsed().as_secs_f64();
+            check_curve(&tmp)?;
+
+            let mut doc: serde_json::Map<String, Value> = serde_json::from_slice(&fs::read(&tmp)?)?;
+            doc.insert("replay_wall_seconds".to_string(), seconds.into());
+            doc.insert("trace_meta".to_string(), meta.into());
+            doc.insert("cpus".to_string(), cpus.into());
+            atomic_write_string(&out, &serde_json::to_string(&doc)?)?;
+            fs::remove_file(&tmp)?;
+            Ok(ItemOutput::ok(Some(out)))
         },
-        |_item, done, total| {
-            ctx.emit_live_partial(&format!(
-                "Parallel HW replay: {done}/{total} (kernel, T) evaluated"
-            ));
-        },
+        |_item| {},
     )?;
 
-    // Stage 4: summarize & plot
-    let scripts_dir = ctx
-        .env
-        .repo_root
-        .join("new-data")
-        .join("parallel-hw")
-        .join("scripts");
+    // Stage 3: tables and figures of the configurations above
+    let table = ctx.work_dir.join("tables").join("by-kernel-threads.csv");
+    if !table_covers(&table, &measure.items) {
+        ctx.checkpoints(|db| db.reset_stage(ctx.dataset, ctx.mode, SUMMARY_STAGE))?;
+    }
+    let kernels: Vec<&str> = parallel_kernels_for(ctx.mode).iter().map(|(k, _)| *k).collect();
+    let (kernels, threads) = (kernels.join(","), list(&threads));
+    let variables = [
+        ("PARALLEL_HW_OUT", ctx.work_dir.as_os_str()),
+        ("PARALLEL_HW_KERNELS", OsStr::new(&kernels)),
+        ("PARALLEL_HW_THREADS", OsStr::new(&threads)),
+    ];
     ctx.run_stage(
-        &specs[3],
+        find_stage(specs, SUMMARY_STAGE)?,
         1,
         |item_key| match item_key {
             "summarize" => {
-                let mut cmd = Command::new(&python);
-                cmd.arg(scripts_dir.join("40-summarize.py"))
-                    .env("PARALLEL_HW_OUT", ctx.work_dir)
-                    .env("PARALLEL_HW_TRACES", &traces_dir);
-                if let Err(err) = ctx.run_checked(&mut cmd, "parallel-hw 40-summarize.py") {
-                    if is_canceled_error(&err) {
-                        return Err(err);
-                    }
-                    ctx.log(
-                        LogLevel::Warn,
-                        format!("parallel-hw 40-summarize.py skipped ({err:#}); Rust metrics remain available."),
-                    );
-                }
-                Ok(ItemOutput::ok(Some(ctx.work_dir.join("tables"))))
+                let tables = ctx.work_dir.join("tables");
+                ctx.run_script("parallel-hw/scripts/40-summarize.py", &tables, &variables)?;
+                Ok(ItemOutput::ok(Some(table.clone())))
             }
             "plot" => {
-                let fig_dir = ctx.work_dir.join("figures");
-                fs::create_dir_all(&fig_dir)?;
-                let mut cmd = Command::new(&python);
-                cmd.arg(scripts_dir.join("50-plot.py"))
-                    .env("PARALLEL_HW_OUT", ctx.work_dir)
-                    .env("PARALLEL_HW_TRACES", &traces_dir);
-                if let Err(err) = ctx.run_checked(&mut cmd, "parallel-hw 50-plot.py") {
-                    if is_canceled_error(&err) {
-                        return Err(err);
-                    }
-                    ctx.log(
-                        LogLevel::Warn,
-                        format!("parallel-hw 50-plot.py skipped ({err:#}); live TUI curves remain available."),
-                    );
-                }
+                let figures = ctx.work_dir.join("figures");
+                ctx.run_script("parallel-hw/scripts/50-plot.py", &figures, &variables)?;
                 ctx.sync_plots();
-                Ok(ItemOutput::ok(Some(fig_dir)))
+                Ok(ItemOutput::ok(Some(ctx.first_figure()?)))
             }
             other => bail!("unknown parallel-hw summarize_plot item `{other}`"),
         },
-        |_item, _done, _total| {},
+        |_item| {},
     )?;
 
     Ok(format!("Parallel HW [{}] completed", ctx.mode.as_str()))
 }
 
-fn prune_parallel_traces(
-    k_trace_dir: &Path,
-    k_raw_dir: &Path,
-    kernel: &str,
-    threads: usize,
-    lowest_t: usize,
-    all_threads: &[usize],
-    lock: &Mutex<()>,
-) -> usize {
-    let Ok(_guard) = lock.lock() else {
-        return 0;
-    };
-    let mut removed = 0usize;
-    let prefix = format!("{kernel}-T{threads}.");
-    if let Ok(entries) = fs::read_dir(k_trace_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_s = name.to_string_lossy();
-            if name_s.starts_with(&prefix)
-                && name_s.ends_with(".trace")
-                && fs::remove_file(entry.path()).is_ok()
-            {
-                removed += 1;
+/// Part of a capture that a thread may wait for its CPU. In quick runs on a busy machine, the error
+/// stayed within 0.4 percentage points of the published one below this value and rarely above it.
+const MAX_CAPTURE_DELAY: f64 = 0.1;
+
+/// The longest time that a thread waited for its CPU, as a part of the capture.
+fn capture_delay(meta: &str) -> Result<f64> {
+    meta.lines()
+        .find_map(|line| line.strip_prefix("waited "))
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| anyhow!("the capture did not report the delay of its threads"))
+}
+
+/// Record the items that `runs` rejects as skipped and return the stage with the other items.
+fn skip_items(
+    ctx: &RunContext<'_>,
+    spec: &StageSpec,
+    runs: impl Fn(&str) -> bool,
+    reason: &str,
+) -> StageSpec {
+    let (items, skipped) = spec.items.iter().cloned().partition(|item| runs(item));
+    let with_items = |items: Vec<String>| StageSpec { items, ..spec.clone() };
+    let skipped = with_items(skipped);
+    if !skipped.items.is_empty() {
+        ctx.skip_stage(&skipped, reason);
+    }
+    with_items(items)
+}
+
+/// The miss-ratio curve in an output of `analyzer` or `psample-replay`.
+#[derive(Deserialize)]
+struct CurveFile {
+    #[serde(alias = "miss_ratio_curve", alias = "miss_ratio_curves")]
+    curve: CurvePoints,
+}
+
+#[derive(Deserialize)]
+struct CurvePoints {
+    #[serde(alias = "turning_points", alias = "cache_sizes")]
+    sizes: Vec<f64>,
+    #[serde(alias = "miss_ratio", alias = "exact")]
+    ratios: Vec<f64>,
+}
+
+fn check_curve(path: &Path) -> Result<()> {
+    let bytes = fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let CurveFile { curve } = serde_json::from_slice(&bytes)
+        .with_context(|| format!("{} is damaged", path.display()))?;
+    if curve.sizes.is_empty() || curve.sizes.len() != curve.ratios.len() {
+        bail!("{} has no miss-ratio curve", path.display());
+    }
+    Ok(())
+}
+
+/// Whether the rows of `table` (`kernel,threads,...`) are exactly the configurations `items`.
+fn table_covers(table: &Path, items: &[String]) -> bool {
+    let text = fs::read_to_string(table).unwrap_or_default();
+    let rows: HashSet<String> = text
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut fields = line.split(',');
+            Some(format!("{}@T{}", fields.next()?, fields.next()?))
+        })
+        .collect();
+    rows.len() == items.len() && items.iter().all(|item| rows.contains(item))
+}
+
+/// The traces of one configuration: `<name>.<thread>` and `<name>.seq`. They are deleted when
+/// the value goes out of scope, also after an error or a stop.
+struct TraceFiles<'a> {
+    dir: &'a Path,
+    name: &'a str,
+    keep: bool,
+}
+
+impl TraceFiles<'_> {
+    fn delete(&self) {
+        for entry in fs::read_dir(self.dir).into_iter().flatten().flatten() {
+            let file = entry.file_name();
+            let suffix = file
+                .to_str()
+                .and_then(|f| f.strip_prefix(self.name))
+                .and_then(|f| f.strip_prefix('.'));
+            if suffix.is_some_and(|s| s == "seq" || s.parse::<usize>().is_ok()) {
+                let _ = fs::remove_file(entry.path());
             }
         }
     }
-    // Remove shared `.seq` once every configured T for this kernel has its `.hw.json`
-    let all_done = all_threads
-        .iter()
-        .all(|&t| k_raw_dir.join(format!("{kernel}-T{t}.hw.json")).exists());
-    if all_done {
-        let seq_path = k_trace_dir.join(format!("{kernel}-T{lowest_t}.seq"));
-        if seq_path.exists() && fs::remove_file(&seq_path).is_ok() {
-            removed += 1;
+}
+
+impl Drop for TraceFiles<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            self.delete();
         }
     }
-    removed
 }
 
 // ============================================================================
 // Dataset 5: Hardware PMU Counters (ARM Cortex-X925 / GB10)
 // ============================================================================
 
-fn run_hw_counters(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String> {
-    let runner = ctx.tool(&["cachegrind-runner"], Some("cachegrind-runner"));
-    let clang = ctx.tool(&["clang++"], None);
-    let perf = ctx.tool(&["perf"], None);
-    let python = ctx.tool(&["python3"], None);
+/// `perf` on one Cortex-X925 core.
+struct L1dCounters {
+    perf: PathBuf,
+    pmu: String,
+    cpu: usize,
+}
 
-    let results_dir = ctx.work_dir.join("results");
-    fs::create_dir_all(&results_dir)?;
-    let gb10_csv = results_dir.join("gb10.csv");
-
-    let live_pmu = ctx.env.has_cortex_x925_pmu && ctx.env.perf_available;
-    let has_bundled_gb10 = ctx
-        .env
-        .repo_root
-        .join("new-data")
-        .join("hwcounters")
-        .join("results")
-        .join("gb10.csv")
-        .is_file();
-    if !live_pmu {
-        let reason = if has_bundled_gb10 {
-            format!(
-                "Live Cortex-X925 PMU unavailable on {} host; reusing local GB10 PMU CSV for cross-check",
-                ctx.env.arch
-            )
-        } else {
-            format!(
-                "Live Cortex-X925 PMU unavailable on {} host; reproducing 64 KiB 4-way modulo vs uniform-set simulations & prediction",
-                ctx.env.arch
-            )
+impl L1dCounters {
+    /// The error says why this machine cannot measure.
+    fn detect(ctx: &RunContext<'_>) -> Result<Self> {
+        let pmu = match &ctx.env.pmu_device {
+            Some(pmu) if ctx.env.has_cortex_x925_pmu => pmu.clone(),
+            _ => bail!("this machine has no Cortex-X925"),
         };
-        ctx.log(LogLevel::Warn, &reason);
-        ctx.skip_stage(&specs[0], &reason);
-        if has_bundled_gb10 {
-            copy_filtered_gb10_reference(ctx, &gb10_csv)?;
-        }
-        ctx.skip_stage(&specs[1], &reason);
-    } else {
-        let programs_dir = ctx.work_dir.join("programs");
-        let build_dir = ctx.work_dir.join("build");
-        let items_dir = results_dir.join("items");
-        fs::create_dir_all(&programs_dir)?;
-        fs::create_dir_all(&build_dir)?;
-        fs::create_dir_all(&items_dir)?;
-
-        // Stage 1: emit freestanding AArch64 kernels
-        ctx.run_stage(
-            &specs[0],
-            ctx.cfg.sim_jobs.max(1),
-            |item_key| {
-                let (suite, kernel) = split_suite_kernel(item_key)?;
-                let input = kernel_mlir_path(&ctx.env.repo_root, suite, kernel);
-                let out_cxx = programs_dir.join(format!("{suite}-{kernel}.cxx"));
-                let tmp_db = build_dir.join(format!("emit-{suite}-{kernel}.db"));
-                let _ = fs::remove_file(&tmp_db);
-
-                let mut cmd = Command::new(&runner);
-                cmd.args(["-i"])
-                    .arg(&input)
-                    .args([
-                        "-B",
-                        &BLOCK_BYTES.to_string(),
-                        "-C",
-                        "128",
-                        "-b",
-                        &BLOCK_BYTES.to_string(),
-                        "-c",
-                        &LL_BYTES.to_string(),
-                        "-a",
-                        &LL_ASSOC.to_string(),
-                        "--row-align",
-                        &ROW_ALIGN.to_string(),
-                        "--cache-sizes",
-                        "128",
-                        "--no-cooldown",
-                        "-d",
-                    ])
-                    .arg(&tmp_db)
-                    .args(["--dump-program"])
-                    .arg(&out_cxx);
-                ctx.run_checked(&mut cmd, &format!("hwcounters emit {item_key}"))?;
-                let _ = fs::remove_file(&tmp_db);
-
-                let src = fs::read_to_string(&out_cxx)?;
-                let patched = src.replace(
-                    r#"asm volatile("xor %edi, %edi\n\tmov $60, %eax\n\tsyscall");"#,
-                    r#"asm volatile("mov x0, #0\n\tmov x8, #93\n\tsvc #0");"#,
-                );
-                if !patched.contains("svc #0") {
-                    bail!("failed to patch AArch64 exit stub in {}", out_cxx.display());
-                }
-                atomic_write_string(&out_cxx, &patched)?;
-                Ok(ItemOutput::ok(Some(out_cxx)))
-            },
-            |_item, _done, _total| {},
-        )?;
-
-        // Stage 2: compile & measure live Cortex-X925 L1D PMU events sequentially
-        let pmu_dev = ctx
-            .env
-            .pmu_device
-            .as_deref()
-            .unwrap_or("armv8_pmuv3_1")
-            .to_string();
-        let events = format!("{pmu_dev}/l1d_cache/u,{pmu_dev}/l1d_cache_refill/u");
-
-        ctx.run_stage(
-            &specs[1],
-            1,
-            |item_key| {
-                let (suite, kernel) = split_suite_kernel(item_key)?;
-                let src = programs_dir.join(format!("{suite}-{kernel}.cxx"));
-                let exe = build_dir.join(format!("{suite}-{kernel}"));
-                let mut cc = Command::new(&clang);
-                cc.args([
-                    "-O2",
-                    "-static",
-                    "-nostdlib",
-                    "-fno-stack-protector",
-                    "-fno-pic",
-                    "-ffreestanding",
-                ])
-                .arg(&src)
-                .args(["-o"])
-                .arg(&exe);
-                ctx.run_checked(&mut cc, &format!("clang++ {item_key}"))?;
-
-                let mut rows = String::new();
-                for run in 1..=3 {
-                    if ctx.is_canceled() {
-                        return Err(CanceledError("hwcounters perf stat".to_string()).into());
-                    }
-                    let t0 = Instant::now();
-                    let mut pcmd = Command::new(&perf);
-                    pcmd.args(["stat", "-x,", "-e", &events]).arg(&exe);
-                    let out = ctx
-                        .cancel
-                        .run_output(&mut pcmd, &format!("perf stat {item_key}"))?;
-                    let secs = t0.elapsed().as_secs_f64();
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    let mut l1 = None;
-                    let mut rf = None;
-                    for line in stderr.lines() {
-                        let cols: Vec<&str> = line.split(',').collect();
-                        if cols.len() >= 3 {
-                            if cols[2].ends_with("l1d_cache/u") {
-                                l1 = cols[0].trim().parse::<u64>().ok();
-                            } else if cols[2].ends_with("l1d_cache_refill/u") {
-                                rf = cols[0].trim().parse::<u64>().ok();
-                            }
-                        }
-                    }
-                    let (Some(l1_val), Some(rf_val)) = (l1, rf) else {
-                        bail!("perf stat returned no L1D counters for {item_key}: {stderr}");
-                    };
-                    rows.push_str(&format!("{suite},{kernel},{run},{l1_val},{rf_val},{secs:.2}\n"));
-                }
-                let item_csv = items_dir.join(format!("{suite}-{kernel}.csv"));
-                atomic_write_string(&item_csv, &rows)?;
-                Ok(ItemOutput::ok(Some(item_csv)))
-            },
-            |_item, done, total| {
-                let _ = assemble_gb10_csv(&items_dir, &gb10_csv, ctx.mode);
-                ctx.emit_live_partial(&format!(
-                    "Cortex-X925 PMU: {done}/{total} kernels measured"
-                ));
-            },
-        )?;
-        let _ = assemble_gb10_csv(&items_dir, &gb10_csv, ctx.mode);
+        // A GB10 also has Cortex-A725 cores, which have a PMU of their own.
+        let list = Path::new("/sys/bus/event_source/devices").join(&pmu).join("cpus");
+        let cores = fs::read_to_string(&list)
+            .with_context(|| format!("cannot read {}", list.display()))?;
+        let allowed = allowed_cpus()?;
+        let cpu = parse_cpu_list(&cores)
+            .into_iter()
+            .find(|cpu| allowed.contains(cpu))
+            .ok_or_else(|| anyhow!("this process may not use a Cortex-X925 core"))?;
+        let counters = Self { perf: ctx.tool(&["perf"], None), pmu, cpu };
+        counters
+            .count(ctx, Path::new("true"), "test of the L1D counters")
+            .context("`perf` cannot read the L1D counters of the Cortex-X925")?;
+        Ok(counters)
     }
 
-    // Stage 3: cross-check & plot
-    let scripts_dir = ctx
-        .env
-        .repo_root
-        .join("new-data")
-        .join("hwcounters")
-        .join("scripts");
+    /// L1D accesses and refills of `program` in user mode.
+    fn count(&self, ctx: &RunContext<'_>, program: &Path, label: &str) -> Result<(u64, u64)> {
+        // `taskset` starts `perf` and not the reverse, so that only `program` is counted.
+        let mut cmd = Command::new("taskset");
+        cmd.env("LC_ALL", "C")
+            .args(["-c", &self.cpu.to_string()])
+            .arg(&self.perf)
+            .args(["stat", "-x,", "-e"])
+            .arg(format!("{0}/l1d_cache/u,{0}/l1d_cache_refill/u", self.pmu))
+            .arg("--")
+            .arg(program);
+        let out = ctx.cancel.run_output(&mut cmd, label)?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() {
+            bail!("{label} failed ({}): {}", out.status, useful_messages(&stderr));
+        }
+        parse_l1d_counters(&stderr)
+    }
+}
+
+/// Read the output of `perf stat -x,`: `count,unit,event,running time,percentage counted,...`.
+fn parse_l1d_counters(text: &str) -> Result<(u64, u64)> {
+    let count = |event: &str| -> Result<u64> {
+        let fields = text
+            .lines()
+            .map(|line| line.split(',').map(str::trim).collect::<Vec<_>>())
+            .find(|fields| fields.get(2).is_some_and(|name| name.ends_with(&format!("/{event}/u"))))
+            .ok_or_else(|| anyhow!("no value for {event}: {}", useful_messages(text)))?;
+        let value: u64 = fields[0]
+            .parse()
+            .map_err(|_| anyhow!("{event} was not counted: {}", fields[0]))?;
+        // `perf` extrapolates the count when it shares the counter with another program.
+        let counted: f64 = fields.get(4).and_then(|p| p.parse().ok()).unwrap_or(0.0);
+        if value == 0 || counted < 100.0 {
+            bail!("{event} is not reliable: count {value}, counted for {counted} % of the time");
+        }
+        Ok(value)
+    };
+    Ok((count("l1d_cache")?, count("l1d_cache_refill")?))
+}
+
+/// Runs of each kernel. The comparison uses the median.
+const COUNTER_RUNS: usize = 3;
+
+/// One line of a counter file.
+#[derive(Deserialize)]
+struct CounterRun {
+    suite: String,
+    kernel: String,
+    l1d_cache: f64,
+    l1d_cache_refill: f64,
+}
+
+/// Median accesses and refills of a kernel.
+fn median_counters(runs: &[CounterRun], suite: &str, kernel: &str) -> Option<(f64, f64)> {
+    let median = |value: fn(&CounterRun) -> f64| {
+        let mut values: Vec<f64> = runs
+            .iter()
+            .filter(|r| r.suite == suite && r.kernel == kernel)
+            .map(value)
+            .collect();
+        values.sort_by(f64::total_cmp);
+        values.get(values.len() / 2).copied()
+    };
+    Some((median(|r| r.l1d_cache)?, median(|r| r.l1d_cache_refill)?))
+}
+
+/// The authors' measurements on an NVIDIA GB10.
+fn author_counters(repo_root: &Path) -> Result<Vec<CounterRun>> {
+    let path = repo_root.join("new-data/hwcounters/results/gb10.csv");
+    let runs = if path.is_file() {
+        let text = fs::read_to_string(&path)?;
+        parse_rows(&text).with_context(|| format!("cannot read {}", path.display()))?
+    } else {
+        parse_rows(GB10_COUNTERS_CSV)?
+    };
+    Ok(runs)
+}
+
+/// Miss ratios of a 64 KiB, 4-way cache, the L1D of the Cortex-X925.
+#[derive(Serialize, Deserialize)]
+struct L1dRatios {
+    modulo4_sim: f64,
+    hashed4_sim: f64,
+    pred_4way: f64,
+    pred_fa: f64,
+}
+
+fn run_hw_counters(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String> {
+    let results_dir = ctx.work_dir.join("results");
+    let sim_dir = ctx.work_dir.join("sim64k");
+    fs::create_dir_all(&results_dir)?;
+    fs::create_dir_all(&sim_dir)?;
+
+    let counters = L1dCounters::detect(ctx);
+    let measured = match &counters {
+        Ok(counters) => measure_l1d_counters(ctx, specs, counters, &results_dir)?,
+        Err(_) if ctx.is_canceled() => return Err(CanceledError("hwcounters".to_string()).into()),
+        Err(err) => {
+            let cause = format!("{err:#}");
+            let reason = format!(
+                "Not measured: {}. The hardware counters in the figure are the authors' measurements on an NVIDIA GB10. This machine computes the simulations and the predictions.",
+                cause.trim_end_matches('.')
+            );
+            ctx.log(LogLevel::Warn, &reason);
+            for stage in ["emit", "measure_pmu"] {
+                ctx.skip_stage(find_stage(specs, stage)?, &reason);
+            }
+            Vec::new()
+        }
+    };
+
+    // Stage 3: simulations and predictions with the geometry of the hardware
+    let simulate = find_stage(specs, "simulate")?;
+    let ratios_path = |item: &str| sim_dir.join(format!("{}.json", item.replace('/', "-")));
     ctx.run_stage(
-        &specs[2],
+        simulate,
+        stage_workers(ctx.dataset, &simulate.id, ctx.cfg),
+        |item_key| {
+            let (suite, kernel) = split_suite_kernel(item_key)?;
+            let ratios = l1d_ratios(ctx, &sim_dir, suite, kernel)?;
+            let out = ratios_path(item_key);
+            atomic_write_string(&out, &serde_json::to_string(&ratios)?)?;
+            Ok(ItemOutput::ok(Some(out)))
+        },
+        |_item| {},
+    )?;
+
+    // Stage 4: table and figure
+    let authors = author_counters(&ctx.env.repo_root)?;
+    let mut table = String::from(
+        "suite,kernel,hw_accesses,hw_refills,hw_refill_ratio,author_hw_refills,author_hw_refill_ratio,modulo4_sim,hashed4_sim,pred_4way,pred_fa,hw_source\n",
+    );
+    for item in &simulate.items {
+        let (suite, kernel) = split_suite_kernel(item)?;
+        let sim: L1dRatios = serde_json::from_slice(&fs::read(ratios_path(item))?)?;
+        // Values that this machine did not measure stay empty.
+        let (here, source) = match median_counters(&measured, suite, kernel) {
+            Some((a, r)) => (format!("{a:.0},{r:.0},{:.6}", r / a), "measured"),
+            None => (",,".to_string(), "authors"),
+        };
+        let author = median_counters(&authors, suite, kernel)
+            .map_or_else(|| ",".to_string(), |(a, r)| format!("{r:.0},{:.6}", r / a));
+        table.push_str(&format!(
+            "{suite},{kernel},{here},{author},{:.6},{:.6},{:.6},{:.6},{source}\n",
+            sim.modulo4_sim, sim.hashed4_sim, sim.pred_4way, sim.pred_fa
+        ));
+    }
+    let comparison = results_dir.join("comparison.csv");
+    if fs::read_to_string(&comparison).ok().as_deref() != Some(table.as_str()) {
+        ctx.checkpoints(|db| db.reset_stage(ctx.dataset, ctx.mode, SUMMARY_STAGE))?;
+    }
+    ctx.run_stage(
+        find_stage(specs, SUMMARY_STAGE)?,
         1,
         |item_key| match item_key {
             "summarize" => {
-                // Compute self-contained 64 KiB 4-way modulo/hashed Cachegrind + Smith 4-way
-                // prediction and merge live/local GB10 PMU measurements when present.
-                build_hw_64k_comparison(ctx, &gb10_csv, &results_dir.join("comparison.csv"))?;
-                ctx.emit_live_partial("HW counters 64 KiB 4-way comparison table updated");
-                Ok(ItemOutput::ok(Some(results_dir.join("comparison.csv"))))
+                atomic_write_string(&comparison, &table)?;
+                Ok(ItemOutput::ok(Some(comparison.clone())))
             }
             "plot" => {
-                let fig_dir = ctx.work_dir.join("figures");
-                fs::create_dir_all(&fig_dir)?;
-                let mut cmd = Command::new(&python);
-                cmd.arg(scripts_dir.join("40-plot.py"))
-                    .env("HW_OUT", ctx.work_dir);
-                if let Err(err) = ctx.run_checked(&mut cmd, "hwcounters 40-plot.py") {
-                    if is_canceled_error(&err) {
-                        return Err(err);
-                    }
-                    ctx.log(
-                        LogLevel::Warn,
-                        format!("hwcounters 40-plot.py skipped ({err:#}); live TUI comparison remains available."),
-                    );
-                }
+                let figures = ctx.work_dir.join("figures");
+                let variables = [("HW_OUT", ctx.work_dir.as_os_str())];
+                ctx.run_script("hwcounters/scripts/40-plot.py", &figures, &variables)?;
                 ctx.sync_plots();
-                Ok(ItemOutput::ok(Some(fig_dir)))
+                Ok(ItemOutput::ok(Some(ctx.first_figure()?)))
             }
             other => bail!("unknown hwcounters summarize_plot item `{other}`"),
         },
-        |_item, _done, _total| {},
+        |_item| {},
     )?;
 
-    Ok(if live_pmu {
-        format!("HW Counters [{}] completed (live Cortex-X925 PMU)", ctx.mode.as_str())
-    } else if gb10_csv.is_file() {
-        format!(
-            "HW Counters [{}] completed (GB10 PMU cross-check)",
-            ctx.mode.as_str()
-        )
-    } else {
-        format!(
-            "HW Counters [{}] completed (64 KiB 4-way modulo vs uniform-set reproduction; live PMU requires Cortex-X925 + perf)",
-            ctx.mode.as_str()
-        )
-    })
+    Ok(format!(
+        "HW Counters [{}] completed (hardware counters: {})",
+        ctx.mode.as_str(),
+        if counters.is_ok() { "measured on this machine" } else { "measured by the authors" }
+    ))
 }
 
-fn build_hw_64k_comparison(ctx: &RunContext<'_>, gb10_csv: &Path, dest: &Path) -> Result<()> {
+/// Compile the kernels for the Cortex-X925 and count their L1D accesses and refills.
+fn measure_l1d_counters(
+    ctx: &RunContext<'_>,
+    specs: &[StageSpec],
+    counters: &L1dCounters,
+    results_dir: &Path,
+) -> Result<Vec<CounterRun>> {
+    let clang = ctx.tool(&["clang++"], None);
+    let programs_dir = ctx.work_dir.join("programs");
+    let build_dir = ctx.work_dir.join("build");
+    let items_dir = results_dir.join("measured");
+    for dir in [&programs_dir, &build_dir, &items_dir] {
+        fs::create_dir_all(dir)?;
+    }
+
+    // Stage 1: the C++ programs that the simulations run
+    ctx.run_stage(
+        find_stage(specs, "emit")?,
+        ctx.cfg.sim_jobs.max(1),
+        |item_key| {
+            let (suite, kernel) = split_suite_kernel(item_key)?;
+            let input = kernel_mlir_path(&ctx.env.repo_root, suite, kernel);
+            let out_cxx = programs_dir.join(format!("{suite}-{kernel}.cxx"));
+            let tmp_db = build_dir.join(format!("emit-{suite}-{kernel}.db"));
+            let _ = fs::remove_file(&tmp_db);
+
+            let mut cmd = ctx.simulator(&input, 128);
+            cmd.args(["--cache-sizes", "128", "--no-cooldown", "-d"])
+                .arg(&tmp_db)
+                .arg("--dump-program")
+                .arg(&out_cxx);
+            ctx.run_checked(&mut cmd, &format!("hwcounters emit {item_key}"))?;
+            let _ = fs::remove_file(&tmp_db);
+            Ok(ItemOutput::ok(Some(out_cxx)))
+        },
+        |_item| {},
+    )?;
+
+    // Stage 2: three runs of each program, one program at a time
+    let measure = find_stage(specs, "measure_pmu")?;
+    let rows_path = |item: &str| items_dir.join(format!("{}.csv", item.replace('/', "-")));
+    ctx.run_stage(
+        measure,
+        1,
+        |item_key| {
+            let (suite, kernel) = split_suite_kernel(item_key)?;
+            let src = programs_dir.join(format!("{suite}-{kernel}.cxx"));
+            let exe = build_dir.join(format!("{suite}-{kernel}"));
+            let mut cc = Command::new(&clang);
+            cc.args([
+                "-O2",
+                "-static",
+                "-nostdlib",
+                "-fno-stack-protector",
+                "-fno-pic",
+                "-ffreestanding",
+            ])
+            .arg(&src)
+            .args(["-o"])
+            .arg(&exe);
+            ctx.run_checked(&mut cc, &format!("clang++ {item_key}"))?;
+
+            let mut rows = String::from("suite,kernel,run,l1d_cache,l1d_cache_refill,seconds\n");
+            for run in 1..=COUNTER_RUNS {
+                let start = Instant::now();
+                let (accesses, refills) =
+                    counters.count(ctx, &exe, &format!("perf stat {item_key}"))?;
+                let seconds = start.elapsed().as_secs_f64();
+                rows.push_str(&format!("{suite},{kernel},{run},{accesses},{refills},{seconds:.2}\n"));
+            }
+            let out = rows_path(item_key);
+            atomic_write_string(&out, &rows)?;
+            Ok(ItemOutput::ok(Some(out)))
+        },
+        |_item| {},
+    )?;
+
+    let mut runs: Vec<CounterRun> = Vec::new();
+    for item in &measure.items {
+        runs.extend(parse_rows::<CounterRun>(&fs::read_to_string(rows_path(item))?)?);
+    }
+    Ok(runs)
+}
+
+/// Simulate and predict the L1D miss ratios of a kernel.
+fn l1d_ratios(
+    ctx: &RunContext<'_>,
+    scratch: &Path,
+    suite: &str,
+    kernel: &str,
+) -> Result<L1dRatios> {
     const HW_ASSOC: usize = 4;
     const HW_SETS: usize = 256;
     const HW_CAP_BYTES: u64 = (HW_ASSOC * HW_SETS) as u64 * BLOCK_BYTES;
 
-    let runner = ctx.tool(&["cachegrind-runner"], Some("cachegrind-runner"));
-    let scratch = ctx.work_dir.join("sim64k");
-    fs::create_dir_all(&scratch)?;
-
-    // Optional live or local GB10 PMU measurements keyed by (suite, kernel) -> Vec<(l1d_cache, refill)>
-    let mut hw_runs: HashMap<(String, String), Vec<(f64, f64)>> = HashMap::new();
-    if let Ok(text) = fs::read_to_string(gb10_csv) {
-        let mut lines = text.lines();
-        if lines.next().is_some() {
-            for line in lines {
-                let cols: Vec<&str> = line.split(',').collect();
-                if cols.len() >= 5
-                    && let (Ok(acc), Ok(rf)) = (cols[3].trim().parse::<f64>(), cols[4].trim().parse::<f64>())
-                    && acc > 0.0
-                {
-                    hw_runs
-                        .entry((cols[0].trim().to_string(), cols[1].trim().to_string()))
-                        .or_default()
-                        .push((acc, rf));
-                }
-            }
-        }
-    }
-
-    let selected = kernels_for(DatasetId::HwCounters, ctx.mode);
-    let mut out = String::from(
-        "suite,kernel,hw_accesses,hw_refills,hw_refill_ratio,modulo4_sim,hashed4_sim,pred_4way,pred_fa,hw_minus_modulo4_sim_pp,hw_minus_hashed4_sim_pp,hw_minus_pred_4way_pp,hashed_minus_pred_4way_pp,modulo_minus_hashed_pp\n",
-    );
-
-    let run_64k_cg = |suite: &str, kernel: &str, hashed: bool| -> Result<f64> {
+    let simulate = |hashed: bool| -> Result<f64> {
         let tag = if hashed { "hashed" } else { "modulo" };
         let db_path = scratch.join(format!("{suite}-{kernel}-{tag}.db"));
         let _ = fs::remove_file(&db_path);
         let input = kernel_mlir_path(&ctx.env.repo_root, suite, kernel);
-        let mut cmd = Command::new(&runner);
-        cmd.args(["-i"])
-            .arg(&input)
-            .args([
-                "-B",
-                &BLOCK_BYTES.to_string(),
-                "-C",
-                &HW_CAP_BYTES.to_string(),
-                "-b",
-                &BLOCK_BYTES.to_string(),
-                "-c",
-                &LL_BYTES.to_string(),
-                "-a",
-                &LL_ASSOC.to_string(),
-                "--row-align",
-                &ROW_ALIGN.to_string(),
-                "--cache-sizes",
-                &HW_CAP_BYTES.to_string(),
-                "-A",
-                &HW_ASSOC.to_string(),
-                "--no-cooldown",
-                "-d",
-            ])
+        let mut cmd = ctx.simulator(&input, HW_CAP_BYTES);
+        cmd.args(["--cache-sizes", &HW_CAP_BYTES.to_string()])
+            .args(["-A", &HW_ASSOC.to_string(), "--no-cooldown", "-d"])
             .arg(&db_path);
         if hashed {
             cmd.arg("--hash");
@@ -2764,93 +2419,19 @@ fn build_hw_64k_comparison(ctx: &RunContext<'_>, gb10_csv: &Path, dest: &Path) -
         Ok(misses as f64 / total as f64)
     };
 
-    for (suite, kernel) in selected {
-        if ctx.is_canceled() {
-            return Err(CanceledError("hwcounters 64k comparison".to_string()).into());
-        }
-        let fa_path = ctx.ensure_fa_prediction(&suite, &kernel)?;
-        let model = crate::datasets::metrics::MrcModel::load(&fa_path)
-            .with_context(|| format!("failed to load FA model {}", fa_path.display()))?;
-        let pred_4way = model.assoc_ratio(HW_ASSOC, HW_SETS, true);
-        let pred_fa = model.ratio(HW_CAP_BYTES, true);
-        let modulo4 = run_64k_cg(&suite, &kernel, false)?;
-        let hashed4 = run_64k_cg(&suite, &kernel, true)?;
-
-        let hashed_minus_pred = 100.0 * (hashed4 - pred_4way);
-        let modulo_minus_hashed = 100.0 * (modulo4 - hashed4);
-
-        if let Some(runs) = hw_runs.get(&(suite.clone(), kernel.clone()))
-            && !runs.is_empty()
-        {
-            let mut accs: Vec<f64> = runs.iter().map(|r| r.0).collect();
-            let mut rfs: Vec<f64> = runs.iter().map(|r| r.1).collect();
-            accs.sort_by(f64::total_cmp);
-            rfs.sort_by(f64::total_cmp);
-            let acc = accs[accs.len() / 2];
-            let rf = rfs[rfs.len() / 2];
-            let ratio = rf / acc;
-            let hm = 100.0 * (ratio - modulo4);
-            let hh = 100.0 * (ratio - hashed4);
-            let hp = 100.0 * (ratio - pred_4way);
-            out.push_str(&format!(
-                "{suite},{kernel},{acc:.0},{rf:.0},{ratio:.6},{modulo4:.6},{hashed4:.6},{pred_4way:.6},{pred_fa:.6},{hm:.6},{hh:.6},{hp:.6},{hashed_minus_pred:.6},{modulo_minus_hashed:.6}\n"
-            ));
-        } else {
-            out.push_str(&format!(
-                "{suite},{kernel},,,,{modulo4:.6},{hashed4:.6},{pred_4way:.6},{pred_fa:.6},,,,{hashed_minus_pred:.6},{modulo_minus_hashed:.6}\n"
-            ));
-        }
-    }
-
-    atomic_write_string(dest, &out)
-}
-
-fn copy_filtered_gb10_reference(ctx: &RunContext<'_>, dest: &Path) -> Result<()> {
-    let ref_csv = ctx
-        .env
-        .repo_root
-        .join("new-data")
-        .join("hwcounters")
-        .join("results")
-        .join("gb10.csv");
-    let text = fs::read_to_string(&ref_csv)
-        .with_context(|| format!("missing bundled GB10 reference CSV {}", ref_csv.display()))?;
-    if ctx.mode == RunMode::Full {
-        return atomic_write_string(dest, &text);
-    }
-    let keep: HashSet<(String, String)> = kernels_for(DatasetId::HwCounters, ctx.mode)
-        .into_iter()
-        .collect();
-    let mut out = String::new();
-    for (idx, line) in text.lines().enumerate() {
-        if idx == 0 {
-            out.push_str(line);
-            out.push('\n');
-            continue;
-        }
-        let mut parts = line.split(',');
-        if let (Some(s), Some(k)) = (parts.next(), parts.next())
-            && keep.contains(&(s.to_string(), k.to_string()))
-        {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    atomic_write_string(dest, &out)
-}
-
-fn assemble_gb10_csv(items_dir: &Path, dest: &Path, mode: RunMode) -> Result<()> {
-    let mut buf = String::from("suite,kernel,run,l1d_cache,l1d_cache_refill,seconds\n");
-    for (suite, kernel) in kernels_for(DatasetId::HwCounters, mode) {
-        if let Ok(text) = fs::read_to_string(items_dir.join(format!("{suite}-{kernel}.csv"))) {
-            buf.push_str(&text);
-        }
-    }
-    atomic_write_string(dest, &buf)
+    let fa_path = ctx.ensure_fa_prediction(suite, kernel)?;
+    let model = MrcModel::load(&fa_path)
+        .with_context(|| format!("failed to load FA model {}", fa_path.display()))?;
+    Ok(L1dRatios {
+        modulo4_sim: simulate(false)?,
+        hashed4_sim: simulate(true)?,
+        pred_4way: model.assoc_ratio(HW_ASSOC, HW_SETS, true),
+        pred_fa: model.ratio(HW_CAP_BYTES, true),
+    })
 }
 
 /// Build an up-to-date `DatasetOverview` by combining stage specs, SQLite checkpoint records,
-/// persisted/computed metrics, and plot artifacts.
+/// and plot artifacts.
 pub fn build_overview(
     dataset: DatasetId,
     mode: RunMode,
@@ -2860,51 +2441,12 @@ pub fn build_overview(
     let specs = stages_for(dataset, mode);
     let stages = build_initial_stage_progress(dataset, mode, &specs, db);
 
-    let has_any_progress = stages.iter().any(|s| s.completed_items > 0);
-    let all_done = !stages.is_empty()
-        && stages
-            .iter()
-            .all(|s| matches!(s.status, StageStatus::Completed | StageStatus::Skipped));
-
-    let mut metrics = db.load_metrics(dataset, mode).unwrap_or_default();
-    if metrics.is_empty()
-        && has_any_progress
-        && let Ok((computed, _)) = compute_metrics(dataset, mode, env, !all_done)
-        && !computed.is_empty()
-    {
-        metrics = computed;
-    }
-    if metrics.is_empty() {
-        metrics = crate::datasets::metrics::load_reference_metrics(dataset, env);
-    }
-
-    let mut plots = crate::datasets::catalog::default_plots_for(dataset, mode, env);
-    if let Ok(saved) = db.load_plot_artifacts(dataset) {
-        let saved_map: HashMap<String, PlotArtifact> =
-            saved.into_iter().map(|p| (p.id.clone(), p)).collect();
-        for plot in &mut plots {
-            if let Some(sp) = saved_map.get(&plot.id) {
-                if plot.reproduced_png.is_none()
-                    && let Some(p) = &sp.reproduced_png
-                    && p.exists()
-                {
-                    plot.reproduced_png = Some(p.clone());
-                }
-                if plot.reproduced_pdf.is_none()
-                    && let Some(p) = &sp.reproduced_pdf
-                    && p.exists()
-                {
-                    plot.reproduced_pdf = Some(p.clone());
-                }
-            }
-        }
-    }
+    let plots = crate::datasets::catalog::default_plots_for(dataset, mode, env);
 
     Ok(crate::types::DatasetOverview {
         dataset,
         mode,
         stages,
-        metrics,
         plots,
     })
 }
@@ -2916,8 +2458,9 @@ fn normalize_program_name(program: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use chrono::Utc;
+
     use super::*;
-    use crate::types::MetricVerdict;
     use tempfile::TempDir;
 
     fn test_env(root: PathBuf) -> EnvInfo {
@@ -2968,59 +2511,52 @@ mod tests {
     }
 
     #[test]
-    fn prune_parallel_traces_removes_traces_early_and_seq_only_when_all_done() {
-        let tmp = TempDir::new().ok();
-        assert!(tmp.is_some());
-        if let Some(dir) = tmp {
-            let trace_dir = dir.path().join("traces");
-            let raw_dir = dir.path().join("raw");
-            let _ = fs::create_dir_all(&trace_dir);
-            let _ = fs::create_dir_all(&raw_dir);
-
-            let t2_0 = trace_dir.join("gesummv-T2.t0.trace");
-            let t2_1 = trace_dir.join("gesummv-T2.t1.trace");
-            let t4_0 = trace_dir.join("gesummv-T4.t0.trace");
-            let seq = trace_dir.join("gesummv-T2.seq");
-            let _ = fs::write(&t2_0, "a");
-            let _ = fs::write(&t2_1, "b");
-            let _ = fs::write(&t4_0, "c");
-            let _ = fs::write(&seq, "seq");
-            let _ = fs::write(raw_dir.join("gesummv-T2.hw.json"), "{}");
-
-            let lock = Mutex::new(());
-            let removed1 = prune_parallel_traces(
-                &trace_dir,
-                &raw_dir,
-                "gesummv",
-                2,
-                2,
-                &[2, 4],
-                &lock,
-            );
-            assert_eq!(removed1, 2);
-            assert!(!t2_0.exists());
-            assert!(!t2_1.exists());
-            assert!(t4_0.exists());
-            assert!(seq.exists()); // Must keep .seq until T=4 finishes!
-
-            let _ = fs::write(raw_dir.join("gesummv-T4.hw.json"), "{}");
-            let removed2 = prune_parallel_traces(
-                &trace_dir,
-                &raw_dir,
-                "gesummv",
-                4,
-                2,
-                &[2, 4],
-                &lock,
-            );
-            assert_eq!(removed2, 2); // t4_0 + seq
-            assert!(!t4_0.exists());
-            assert!(!seq.exists());
+    fn traces_of_one_configuration_are_deleted() {
+        let dir = TempDir::new().unwrap();
+        let traces = ["gesummv-T2.0", "gesummv-T2.1", "gesummv-T2.seq"];
+        let others = ["gesummv-T2.meta", "gesummv-T2.cxx", "gesummv-T4.0", "gesummv-T4.seq"];
+        for file in traces.iter().chain(&others) {
+            fs::write(dir.path().join(file), "x").unwrap();
         }
+        drop(TraceFiles { dir: dir.path(), name: "gesummv-T2", keep: true });
+        assert!(traces.iter().all(|f| dir.path().join(f).exists()));
+        drop(TraceFiles { dir: dir.path(), name: "gesummv-T2", keep: false });
+        assert!(!traces.iter().any(|f| dir.path().join(f).exists()));
+        assert!(others.iter().all(|f| dir.path().join(f).exists()));
     }
 
     #[test]
-    fn build_overview_aggregates_checkpoints_and_falls_back_to_reference_metrics() {
+    fn a_curve_file_must_have_a_curve() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("curve.json");
+        let accepts = |text: &str| {
+            fs::write(&file, text).unwrap();
+            check_curve(&file).is_ok()
+        };
+        let measured = r#"{"miss_ratio_curves":{"cache_sizes":[0,1],"exact":[1,0.5]},"x":0}"#;
+        assert!(accepts(measured));
+        assert!(accepts(r#"{"miss_ratio_curve":{"turning_points":[0],"miss_ratio":[1]}}"#));
+        assert!(!accepts(&measured[..measured.len() - 8]));
+        assert!(!accepts(r#"{"miss_ratio_curves":{"cache_sizes":[],"exact":[]}}"#));
+        assert!(!accepts(r#"{"miss_ratio_curves":{"cache_sizes":[0,1],"exact":null}}"#));
+    }
+
+    #[test]
+    fn unreliable_hardware_counters_are_rejected() {
+        let output = |accesses: &str, share: &str| {
+            format!(
+                "{accesses},,armv8_pmuv3_1/l1d_cache/u,2001,100.00,,\n70,,armv8_pmuv3_1/l1d_cache_refill/u,2001,{share},,\n"
+            )
+        };
+        assert_eq!(parse_l1d_counters(&output("9000", "100.00")).unwrap(), (9000, 70));
+        assert!(parse_l1d_counters(&output("9000", "4.00")).is_err());
+        assert!(parse_l1d_counters(&output("0", "100.00")).is_err());
+        assert!(parse_l1d_counters(&output("<not counted>", "100.00")).is_err());
+        assert!(parse_l1d_counters("perf: command not found").is_err());
+    }
+
+    #[test]
+    fn build_overview_aggregates_checkpoints() {
         let tmp = TempDir::new().ok();
         assert!(tmp.is_some());
         if let Some(dir) = tmp {
@@ -3049,11 +2585,30 @@ mod tests {
                 assert!(ov.is_some());
                 if let Some(ov) = ov {
                     assert_eq!(ov.stages[0].completed_items, 1);
-                    assert_eq!(ov.stages[0].total_items, 4);
-                    assert!(!ov.metrics.is_empty());
-                    assert_eq!(ov.metrics[0].verdict, MetricVerdict::Partial);
+                    assert_eq!(ov.stages[0].total_items, 5);
                 }
             }
         }
+    }
+
+    #[test]
+    fn reset_deletes_only_the_selected_dataset() -> Result<()> {
+        let dir = TempDir::new()?;
+        let env = test_env(dir.path().to_path_buf());
+        let db = StateDb::open(&env.work_dir.join("state.db"))?;
+        let table = |mode, dataset| dataset_work_dir(&env, mode, dataset).join("tables/t.csv");
+        let kept = [
+            table(RunMode::Full, DatasetId::Cost),
+            table(RunMode::Quick, DatasetId::FaAccuracy),
+        ];
+        let deleted = table(RunMode::Quick, DatasetId::Cost);
+        for path in kept.iter().chain([&deleted]) {
+            fs::create_dir_all(path.parent().expect("a directory"))?;
+            fs::write(path, "x")?;
+        }
+        reset_dataset(&env, &db, DatasetId::Cost, RunMode::Quick)?;
+        assert!(!dataset_work_dir(&env, RunMode::Quick, DatasetId::Cost).exists());
+        assert!(kept.iter().all(|path| path.exists()));
+        Ok(())
     }
 }

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::types::{DatasetId, EnvInfo, PlotArtifact, RunMode, StageSpec};
+use crate::types::{DatasetId, EnvInfo, ParallelConfig, PlotArtifact, RunMode, StageSpec};
 
 pub const BLOCK_BYTES: u64 = 64;
 pub const ELEMENTS_PER_BLOCK: usize = 8;
@@ -51,6 +51,29 @@ pub const POLYBENCH_KERNELS: &[&str] = &[
     "trisolve",
     "trmm",
 ];
+
+/// The ten further PolyBench kernels of the author response. They complete the 31 kernels, but
+/// they are kept apart because the tables and figures of the paper cover the 21 kernels above.
+pub const ADDITIONAL_POLYBENCH_KERNELS: &[&str] = &[
+    "jacobi-1d",
+    "adi",
+    "2mm",
+    "durbin",
+    "deriche",
+    "jacobi-2d",
+    "fdtd-2d",
+    "nussinov",
+    "ludcmp",
+    "heat-3d",
+];
+
+/// Suite name of [`ADDITIONAL_POLYBENCH_KERNELS`] in item keys and output files.
+pub const ADDITIONAL_SUITE: &str = "polybench-additional";
+
+pub const QUICK_ADDITIONAL_KERNELS: &[&str] = &["jacobi-1d"];
+
+/// Symbolic PolyBench kernels whose derivation is timed in quick mode.
+pub const QUICK_SYMBOLIC_KERNELS: &[&str] = &["atax", "gemm"];
 
 /// 4 fast, representative kernels for Kick-the-Tires (Quick) mode across FA / Assoc / Cost.
 pub const QUICK_KERNELS: &[(&str, &str)] = &[
@@ -174,15 +197,13 @@ pub fn dinero_sizes(mode: RunMode) -> Vec<u64> {
 /// Selected `(suite, kernel)` pairs for a dataset and mode.
 pub fn kernels_for(dataset: DatasetId, mode: RunMode) -> Vec<(String, String)> {
     match dataset {
-        DatasetId::FaAccuracy | DatasetId::Associativity | DatasetId::Cost => {
-            match mode {
-                RunMode::Quick => QUICK_KERNELS
-                    .iter()
-                    .map(|(s, k)| ((*s).to_string(), (*k).to_string()))
-                    .collect(),
-                RunMode::Full => all_accuracy_kernels(),
-            }
-        }
+        DatasetId::FaAccuracy | DatasetId::Associativity | DatasetId::Cost => match mode {
+            RunMode::Quick => QUICK_KERNELS
+                .iter()
+                .map(|(s, k)| ((*s).to_string(), (*k).to_string()))
+                .collect(),
+            RunMode::Full => all_accuracy_kernels(),
+        },
         DatasetId::HwCounters => match mode {
             RunMode::Quick => QUICK_HW_KERNELS
                 .iter()
@@ -194,6 +215,22 @@ pub fn kernels_for(dataset: DatasetId, mode: RunMode) -> Vec<(String, String)> {
             .iter()
             .map(|(k, _)| ("parallel-hw".to_string(), k.to_string()))
             .collect(),
+    }
+}
+
+/// The author-response kernels that `fa-accuracy` and `cost` cover in `mode`.
+pub fn additional_kernels_for(mode: RunMode) -> &'static [&'static str] {
+    match mode {
+        RunMode::Quick => QUICK_ADDITIONAL_KERNELS,
+        RunMode::Full => ADDITIONAL_POLYBENCH_KERNELS,
+    }
+}
+
+/// The symbolic-size PolyBench kernels whose derivation `cost` times in `mode`.
+pub fn symbolic_kernels_for(mode: RunMode) -> &'static [&'static str] {
+    match mode {
+        RunMode::Quick => QUICK_SYMBOLIC_KERNELS,
+        RunMode::Full => POLYBENCH_KERNELS,
     }
 }
 
@@ -257,6 +294,18 @@ pub fn cost_mrc_repeats(mode: RunMode) -> usize {
     }
 }
 
+/// How many items of a stage run at the same time.
+pub fn stage_workers(dataset: DatasetId, stage_id: &str, cfg: &ParallelConfig) -> usize {
+    match (dataset, stage_id) {
+        // A sweep is parallel inside. A few sweeps at once keep the cores busy while the longest
+        // cache size of one kernel finishes.
+        (DatasetId::FaAccuracy, "cachegrind" | "dinero") => (cfg.sim_jobs / 8).clamp(1, 4),
+        (_, "predict" | "model") => cfg.analyzer_jobs.max(1),
+        (_, "convert" | "dinero" | "simulate") => cfg.sim_jobs.max(1),
+        _ => 1,
+    }
+}
+
 /// Resolve the MLIR input path for an Einsum or PolyBench accuracy kernel.
 pub fn kernel_mlir_path(repo_root: &Path, suite: &str, kernel: &str) -> PathBuf {
     match suite {
@@ -265,7 +314,7 @@ pub fn kernel_mlir_path(repo_root: &Path, suite: &str, kernel: &str) -> PathBuf 
             .join("kernels")
             .join("einsum")
             .join(format!("{kernel}.mlir")),
-        "polybench" => repo_root
+        "polybench" | ADDITIONAL_SUITE => repo_root
             .join("analyzer")
             .join("misc")
             .join("polybench")
@@ -302,27 +351,31 @@ pub fn stages_for(dataset: DatasetId, mode: RunMode) -> Vec<StageSpec> {
                 .into_iter()
                 .map(|(s, k)| format!("{s}/{k}"))
                 .collect();
+            let additional = additional_kernels_for(mode)
+                .iter()
+                .map(|k| format!("{ADDITIONAL_SUITE}/{k}"));
+            let with_additional: Vec<String> = kernels.iter().cloned().chain(additional).collect();
             let cg_n = cachegrind_sizes(mode).len();
             let d4_n = dinero_sizes(mode).len();
             vec![
                 StageSpec {
                     id: "predict".to_string(),
-                    label: "1. Analytical Derivation".to_string(),
+                    label: "Derive the miss-ratio curves".to_string(),
                     description: "Derive fully associative MRCs with `analyzer barvinok --infinite-repeat`."
                         .to_string(),
-                    items: kernels.clone(),
+                    items: with_additional.clone(),
                 },
                 StageSpec {
                     id: "cachegrind".to_string(),
-                    label: "2. Cachegrind FA Sim".to_string(),
+                    label: "Simulate with Cachegrind".to_string(),
                     description: format!(
                         "Simulate fully associative LRU across {cg_n} cache sizes per kernel via `cachegrind-runner`."
                     ),
-                    items: kernels.clone(),
+                    items: with_additional,
                 },
                 StageSpec {
                     id: "dinero".to_string(),
-                    label: "3. Dinero IV FA Sim".to_string(),
+                    label: "Simulate with Dinero IV".to_string(),
                     description: format!(
                         "Replay logical access trace across {d4_n} power-of-two cache sizes via `dineroIV`."
                     ),
@@ -330,7 +383,7 @@ pub fn stages_for(dataset: DatasetId, mode: RunMode) -> Vec<StageSpec> {
                 },
                 StageSpec {
                     id: "summarize_plot".to_string(),
-                    label: "4. Summarize & Plot".to_string(),
+                    label: "Make the tables and figures".to_string(),
                     description: "Compute error tables (`tables/*.csv`) and render MRC/heatmap/CDF figures."
                         .to_string(),
                     items: vec!["summarize".to_string(), "plot".to_string()],
@@ -357,28 +410,28 @@ pub fn stages_for(dataset: DatasetId, mode: RunMode) -> Vec<StageSpec> {
             vec![
                 StageSpec {
                     id: "convert".to_string(),
-                    label: "1. Smith Conversion".to_string(),
+                    label: "Calculate the set-associative curves".to_string(),
                     description: "Convert fully associative curves via Smith incomplete-beta (`assoc-conv`)."
                         .to_string(),
                     items: ka_items.clone(),
                 },
                 StageSpec {
                     id: "dinero".to_string(),
-                    label: "2. Hashed Dinero IV".to_string(),
+                    label: "Simulate with Dinero IV".to_string(),
                     description: "Simulate uniform-hashed set-associative caches across S = 1..512 sets."
                         .to_string(),
                     items: ka_items,
                 },
                 StageSpec {
                     id: "cachegrind".to_string(),
-                    label: "3. Cachegrind Cross-Check".to_string(),
+                    label: "Check with Cachegrind".to_string(),
                     description: "Cross-check uniform-hashed (and modulo in Full mode) set-associative runs."
                         .to_string(),
                     items: cg_items,
                 },
                 StageSpec {
                     id: "summarize_plot".to_string(),
-                    label: "4. Summarize & Plot".to_string(),
+                    label: "Make the tables and figures".to_string(),
                     description: "Evaluate Smith conversion errors (`tables/by-assoc.csv`) and render figures."
                         .to_string(),
                     items: vec!["summarize".to_string(), "plot".to_string()],
@@ -400,7 +453,7 @@ pub fn stages_for(dataset: DatasetId, mode: RunMode) -> Vec<StageSpec> {
             vec![
                 StageSpec {
                     id: "predict_time".to_string(),
-                    label: "1. Prediction Latency".to_string(),
+                    label: "Time one evaluation of a curve".to_string(),
                     description: format!(
                         "Benchmark `mrc` single-point evaluation latency ({} repeats/kernel).",
                         cost_mrc_repeats(mode)
@@ -409,21 +462,35 @@ pub fn stages_for(dataset: DatasetId, mode: RunMode) -> Vec<StageSpec> {
                 },
                 StageSpec {
                     id: "size_scaling".to_string(),
-                    label: "2. Problem-Size Scaling".to_string(),
+                    label: "Increase the problem size".to_string(),
                     description: "Compare analyzer O(1) vs Cachegrind & Dinero IV O(N^k) runtime across N."
                         .to_string(),
                     items: scaling_items,
                 },
                 StageSpec {
                     id: "symbolic".to_string(),
-                    label: "3. Symbolic Derivation".to_string(),
+                    label: "Derive with symbolic sizes".to_string(),
                     description: "Time parametric symbolic derivation of `sym_gemm.mlir` covering all N."
                         .to_string(),
                     items: vec!["sym_gemm".to_string()],
                 },
                 StageSpec {
+                    id: "symbolic_polybench".to_string(),
+                    label: "Time the symbolic PolyBench kernels".to_string(),
+                    description: "Time the symbolic derivation and the curve instantiation of each PolyBench kernel on all threads."
+                        .to_string(),
+                    items: symbolic_kernels_for(mode).iter().map(ToString::to_string).collect(),
+                },
+                StageSpec {
+                    id: "additional_derivation".to_string(),
+                    label: "Time the other ten PolyBench kernels".to_string(),
+                    description: "Time the derivation of the additional PolyBench kernels on all threads."
+                        .to_string(),
+                    items: additional_kernels_for(mode).iter().map(ToString::to_string).collect(),
+                },
+                StageSpec {
                     id: "summarize_plot".to_string(),
-                    label: "4. Summarize & Plot".to_string(),
+                    label: "Make the tables and figures".to_string(),
                     description: "Generate cost summary and `derive-vs-predict` / `size-scaling` figures."
                         .to_string(),
                     items: vec!["summarize_plot".to_string()],
@@ -442,28 +509,21 @@ pub fn stages_for(dataset: DatasetId, mode: RunMode) -> Vec<StageSpec> {
             vec![
                 StageSpec {
                     id: "model".to_string(),
-                    label: "1. Parallel Model".to_string(),
+                    label: "Derive the curves for each number of threads".to_string(),
                     description: "Derive symbolic concurrent reuse-interval model (`--dilation hybrid`)."
                         .to_string(),
                     items: items.clone(),
                 },
                 StageSpec {
-                    id: "trace".to_string(),
-                    label: "2. Pinned Trace Capture".to_string(),
-                    description: "Emit & run pinned pthread trace programs sequentially on idle cores."
-                        .to_string(),
-                    items: items.clone(),
-                },
-                StageSpec {
-                    id: "replay".to_string(),
-                    label: "3. Trace Replay & LRU".to_string(),
-                    description: "Merge per-thread cycle logs via `psample-replay` and prune large traces."
+                    id: "measure".to_string(),
+                    label: "Record and replay the memory accesses".to_string(),
+                    description: "Run each kernel on pinned threads, record every access, and calculate the exact curve. One configuration at a time."
                         .to_string(),
                     items,
                 },
                 StageSpec {
                     id: "summarize_plot".to_string(),
-                    label: "4. Summarize & Plot".to_string(),
+                    label: "Make the tables and figures".to_string(),
                     description: "Compute thread-scaling MAE/MAPE tables and render MRC grid plots."
                         .to_string(),
                     items: vec!["summarize".to_string(), "plot".to_string()],
@@ -478,22 +538,29 @@ pub fn stages_for(dataset: DatasetId, mode: RunMode) -> Vec<StageSpec> {
             vec![
                 StageSpec {
                     id: "emit".to_string(),
-                    label: "1. Emit AArch64 Kernels".to_string(),
-                    description: "Emit stackless freestanding kernels with AArch64 exit stub (X925 only)."
+                    label: "Write the programs".to_string(),
+                    description: "Write the kernels as C++ programs for the Cortex-X925 (only on that CPU)."
                         .to_string(),
                     items: kernels.clone(),
                 },
                 StageSpec {
                     id: "measure_pmu".to_string(),
-                    label: "2. Cortex-X925 PMU".to_string(),
-                    description: "Measure `l1d_cache` / `l1d_cache_refill` via `perf stat` (or use GB10 reference)."
+                    label: "Read the hardware counters".to_string(),
+                    description: "Count L1D accesses and refills with `perf stat` (only on a Cortex-X925; otherwise the figure shows the authors' measurements)."
+                        .to_string(),
+                    items: kernels.clone(),
+                },
+                StageSpec {
+                    id: "simulate".to_string(),
+                    label: "Simulate and predict the miss ratios".to_string(),
+                    description: "Simulate a 64 KiB 4-way cache with Cachegrind and predict its miss ratio."
                         .to_string(),
                     items: kernels,
                 },
                 StageSpec {
                     id: "summarize_plot".to_string(),
-                    label: "3. Cross-Check & Plot".to_string(),
-                    description: "Cross-check GB10 PMU refills vs 4-way modulo/hashed sims and render `hw-vs-sim`."
+                    label: "Make the tables and figures".to_string(),
+                    description: "Compare the hardware counters with the simulations and the prediction."
                         .to_string(),
                     items: vec!["summarize".to_string(), "plot".to_string()],
                 },

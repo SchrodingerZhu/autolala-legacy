@@ -4,7 +4,8 @@
 For every (suite, kernel, A, S): the transformed curve (assoc-conv output,
 cache size in lines) evaluated at A*S lines, against hashed Cachegrind at the
 same geometry (and hashed Dinero IV where A is a power of two). Error in
-percentage points. The unhashed 12-way Cachegrind run (modulo set mapping)
+percentage points. The README describes the full data set, so a partial one gets
+only the tables. The unhashed 12-way Cachegrind run (modulo set mapping)
 is reported separately to show what the uniform-placement assumption buys.
 """
 import bisect
@@ -68,8 +69,6 @@ def main():
     for suite in ("einsum", "polybench"):
         for kernel in kernels[suite]:
             p = FA_PREDS / suite / f"{kernel}.json"
-            if not p.exists():
-                p = NEWDATA / "predictions" / suite / f"{kernel}.json"
             if p.exists():
                 d = json.load(open(p))
                 c = d["miss_ratio_curve"]
@@ -79,9 +78,13 @@ def main():
             cg = read_sim(OUT / "cachegrind" / f"{suite}-a{a}.csv")
             mod = read_sim(OUT / "cachegrind" / f"{suite}-a{a}-modulo.csv")
             d4 = read_sim(OUT / "dinero" / f"{suite}-a{a}.csv")
+            simulated = set(cg) | set(mod) | set(d4)
             for kernel in kernels[suite]:
-                if (suite, kernel) not in fa:
+                sets = [s for s in SETS if (kernel, s) in simulated]
+                if not sets:
                     continue
+                if (suite, kernel) not in fa:
+                    sys.exit(f"no prediction for {suite}/{kernel} in {FA_PREDS}")
                 fa_tp, fa_mr, total, floor = fa[(suite, kernel)]
                 # Cross-check against assoc-conv's full-curve conversion where it exists.
                 pred_path = OUT / "predictions" / suite / f"{kernel}-a{a}.json"
@@ -89,7 +92,7 @@ def main():
                 if pred_path.exists():
                     c = json.load(open(pred_path))["miss_ratio_curve"]
                     conv = (c["turning_points"], c["miss_ratio"])
-                for s in SETS:
+                for s in sets:
                     lines = a * s
                     raw = assoc_miss_ratio(np.asarray(fa_tp), np.asarray(fa_mr), a, s)
                     pred = max(raw, floor)  # single-run floor as in the FA data set
@@ -126,6 +129,8 @@ def main():
                         row["modulo_vs_hashed_pp"] = 100 * abs(m / t - row.get("cachegrind", float("nan")))
                         row["modulo_error_pp"] = 100 * abs(pred - m / t)
                     points.append(row)
+    if not points:
+        sys.exit(f"no simulation results in {OUT}")
     fields = ["suite", "kernel", "assoc", "sets", "cache_bytes", "predicted", "fa_predicted", "dinero", "error_pp",
               "fa_error_pp", "cachegrind", "cachegrind_error_pp", "cachegrind_extra_refs", "modulo",
               "modulo_vs_hashed_pp", "modulo_error_pp", "assoc_conv", "eval_vs_conv"]
@@ -163,6 +168,8 @@ def main():
     by_kernel = []
     for suite in ("einsum", "polybench"):
         for kernel in kernels[suite]:
+            if not any(r["suite"] == suite and r["kernel"] == kernel for r in points):
+                continue
             e = {"suite": suite, "kernel": kernel}
             for a in ASSOCS:
                 sub = [r["error_pp"] for r in points if r["suite"] == suite and r["kernel"] == kernel and r["assoc"] == a and "error_pp" in r]
@@ -177,6 +184,9 @@ def main():
                 w = csv.DictWriter(f, fieldnames=list(rows[0].keys())); w.writeheader()
                 for r in rows:
                     w.writerow({k: (f"{v:.6g}" if isinstance(v, float) else v) for k, v in r.items()})
+    if len(by_kernel) < len(kernels["einsum"]) + len(kernels["polybench"]):
+        print(f"[summarize] {len(points)} points of {len(by_kernel)} kernels -> {tables}")
+        return
     worst = sorted((r for r in points if "error_pp" in r), key=lambda r: -r["error_pp"])[:10]
     conv_checked = [r for r in points if "eval_vs_conv" in r]
     conv_max = max((r["eval_vs_conv"] for r in conv_checked), default=float("nan"))

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Cost summary: derivation time per kernel (from ../predictions/timing.csv),
+"""Cost summary: derivation time per kernel (../predictions/timing.csv, or FA_TIMING_CSV),
 prediction time per kernel (results/prediction-time.csv), analysis vs
 simulation cost against problem size (results/size-scaling.csv) and the
 parallel model's analysis time against T (../parallel/tables/analysis-time.csv).
-Output: README.md and figures/{derive-vs-predict,size-scaling}.pdf
+Output: figures/{derive-vs-predict,size-scaling}.{pdf,png}, and README.md, which describes the
+full data set, when every kernel is there
 """
-import csv, os, statistics, subprocess
+import csv, os, statistics, subprocess, sys
 from pathlib import Path
 import jinja2
 import matplotlib
@@ -22,6 +23,18 @@ FIG = OUT / "figures"
 plt.rcParams.update({"font.size": 7, "axes.titlesize": 7.5, "legend.fontsize": 6.5, "xtick.labelsize": 6.5,
                      "ytick.labelsize": 6.5, "axes.linewidth": 0.5, "grid.color": "#e6e6e2", "grid.linewidth": 0.45,
                      "pdf.fonttype": 42, "savefig.dpi": 220})
+
+
+def kernel_count():
+    script = f'source "{NEWDATA}/scripts/00-env.sh"; echo $((${{#EINSUM_KERNELS[@]}} + ${{#POLYBENCH_KERNELS[@]}}))'
+    return int(subprocess.check_output(["bash", "-c", script], text=True))
+
+
+def read_rows(path):
+    if not path.exists():
+        sys.exit(f"{path} does not exist")
+    with open(path) as f:
+        return list(csv.DictReader(f))
 
 
 def despine(ax, axis="y"):
@@ -55,8 +68,8 @@ def derive_vs_predict(derive, predict):
     ax.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g}"))
     ax.xaxis.set_minor_locator(matplotlib.ticker.NullLocator())
     despine(ax, axis="x")
-    ax.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.45, -0.09), ncol=2, handlelength=1.4)
     fig.tight_layout(pad=0.3)
+    fig.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, 0.0), ncol=2, handlelength=1.4)
     save(fig, "derive-vs-predict")
 
 
@@ -83,31 +96,22 @@ def size_scaling(rows):
 
 
 def main():
-    derive = {}
-    timing_candidates = [
-        Path(os.environ["FA_TIMING_CSV"]) if os.environ.get("FA_TIMING_CSV") else None,
-        OUT / "results" / "timing.csv",
-        NEWDATA / "predictions" / "timing.csv",
-    ]
-    for tp in timing_candidates:
-        if tp and tp.exists():
-            for r in csv.DictReader(open(tp)):
-                derive[(r["suite"], r["kernel"])] = float(r["wall_seconds"])
-            if derive:
-                break
-    predict = {}
-    p = OUT / "results" / "prediction-time.csv"
-    if p.exists():
-        for r in csv.DictReader(open(p)):
-            predict[(r["suite"], r["kernel"])] = float(r["median_ms"])
-    scaling = list(csv.DictReader(open(OUT / "results" / "size-scaling.csv"))) if (OUT / "results" / "size-scaling.csv").exists() else []
-    symbolic = list(csv.DictReader(open(OUT / "results" / "symbolic-time.csv"))) if (OUT / "results" / "symbolic-time.csv").exists() else []
+    timing = Path(os.environ.get("FA_TIMING_CSV", NEWDATA / "predictions" / "timing.csv"))
+    derive = {(r["suite"], r["kernel"]): float(r["wall_seconds"]) for r in read_rows(timing)}
+    predict = {(r["suite"], r["kernel"]): float(r["median_ms"])
+               for r in read_rows(OUT / "results" / "prediction-time.csv")}
+    scaling = read_rows(OUT / "results" / "size-scaling.csv")
+    symbolic = read_rows(OUT / "results" / "symbolic-time.csv")
     partime = list(csv.DictReader(open(NEWDATA / "parallel" / "tables" / "analysis-time.csv"))) if (NEWDATA / "parallel" / "tables" / "analysis-time.csv").exists() else []
-    matched_derive = {k: v for k, v in derive.items() if k in predict}
-    if predict and matched_derive:
-        derive_vs_predict(matched_derive, predict)
-    if scaling:
-        size_scaling(scaling)
+    missing = [k for k in predict if k not in derive]
+    if missing or not predict or not scaling:
+        sys.exit(f"incomplete results in {OUT}: {len(predict)} prediction times, "
+                 f"{len(missing)} of them without a derivation time, {len(scaling)} problem sizes")
+    derive_vs_predict({k: derive[k] for k in predict}, predict)
+    size_scaling(scaling)
+    if len(predict) < kernel_count():
+        print(f"[cost] figures of {len(predict)} kernels in {FIG}")
+        return
     d = sorted(derive.values())
     ctx = {"derive": derive, "predict": predict, "scaling": scaling, "symbolic": symbolic, "partime": partime,
            "derive_stats": ({"n": len(d), "total": sum(d), "mean": statistics.fmean(d), "median": statistics.median(d),

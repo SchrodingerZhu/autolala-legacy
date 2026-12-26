@@ -1,5 +1,6 @@
 pub mod catalog;
-pub mod metrics;
+mod cpus;
+pub mod curve;
 pub mod runner;
 
 use std::path::Path;
@@ -10,8 +11,8 @@ use anyhow::Result;
 use crate::cancel::CancelHandle;
 use crate::db::StateDb;
 use crate::types::{
-    CurveSeries, DatasetId, DatasetOverview, EnvInfo, MetricComparison, ParallelConfig,
-    PlotArtifact, RunMode, StageSpec, WorkerEvent,
+    DatasetId, DatasetOverview, EnvInfo, ParallelConfig, PlotArtifact, RunMode, StageSpec,
+    WorkerEvent,
 };
 
 pub fn stages_for(dataset: DatasetId, mode: RunMode) -> Vec<StageSpec> {
@@ -40,17 +41,4 @@ pub fn run_dataset(
     cancel: CancelHandle,
 ) -> Result<()> {
     runner::run_dataset(dataset, env, cfg, db_path, tx, cancel)
-}
-
-pub fn compute_metrics(
-    dataset: DatasetId,
-    mode: RunMode,
-    env: &EnvInfo,
-    is_partial: bool,
-) -> Result<(Vec<MetricComparison>, Vec<CurveSeries>)> {
-    metrics::compute_metrics(dataset, mode, env, is_partial)
-}
-
-pub fn load_reference_metrics(dataset: DatasetId, env: &EnvInfo) -> Vec<MetricComparison> {
-    metrics::load_reference_metrics(dataset, env)
 }

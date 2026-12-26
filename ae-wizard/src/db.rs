@@ -1,7 +1,9 @@
-use std::fs;
-use std::io::Read;
+use std::collections::HashMap;
+use std::fs::{self, File, TryLockError};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -10,11 +12,11 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use sha2::{Digest, Sha256};
 
 use crate::types::{
-    CheckpointRecord, DatasetId, EnvInfo, MetricComparison, ParallelConfig, PlotArtifact, RunMode,
+    CheckpointRecord, DatasetId, EnvInfo, ParallelConfig, RunMode,
     StageStatus,
 };
 
-const CURRENT_SCHEMA_VERSION: u32 = 1;
+const CURRENT_SCHEMA_VERSION: u32 = 2;
 const SCHEMA_VERSION_KEY: &str = "schema_version";
 const PARALLEL_CONFIG_KEY: &str = "parallel_config";
 const BUSY_TIMEOUT_MS: u64 = 5_000;
@@ -59,43 +61,15 @@ CREATE TABLE IF NOT EXISTS stage_checkpoints (
 CREATE INDEX IF NOT EXISTS idx_stage_checkpoints_status
     ON stage_checkpoints (status);
 
-CREATE TABLE IF NOT EXISTS metrics (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    dataset TEXT NOT NULL,
-    mode TEXT NOT NULL,
-    metric_name TEXT NOT NULL,
-    scope TEXT NOT NULL,
-    reproduced REAL,
-    reference REAL,
-    unit TEXT NOT NULL,
-    delta REAL,
-    verdict TEXT NOT NULL,
-    explanation TEXT NOT NULL,
-    is_partial INTEGER NOT NULL,
-    recorded_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_metrics_dataset_mode
-    ON metrics (dataset, mode);
-
-CREATE TABLE IF NOT EXISTS plot_artifacts (
-    dataset TEXT NOT NULL,
-    id TEXT NOT NULL,
-    title TEXT NOT NULL,
-    caption TEXT NOT NULL,
-    reference_png TEXT,
-    reproduced_png TEXT,
-    reference_pdf TEXT,
-    reproduced_pdf TEXT,
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY (dataset, id)
-);
-
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+";
+
+const MIGRATION_V2_SQL: &str = "
+ALTER TABLE stage_checkpoints ADD COLUMN output_bytes INTEGER;
 ";
 
 /// Structured error variants surfaced by [`StateDb`].
@@ -124,18 +98,81 @@ pub enum DbError {
         #[source]
         source: chrono::ParseError,
     },
-
-    #[error("non-UTF-8 path cannot be stored in SQLite column `{column}`: {}", path.display())]
-    NonUtf8Path {
-        column: &'static str,
-        path: PathBuf,
-    },
 }
 
-/// Persistent SQLite state store for AE runs, item checkpoints, metrics, plots, and settings.
+/// The right to change a work directory. Only one process can hold it. The operating system
+/// releases it when that process ends, also after a crash.
+///
+/// A process that already holds the lock gets it again: a session keeps it for all its steps, and
+/// each step asks for it.
+#[derive(Debug, Clone)]
+pub struct RunLock {
+    _file: Arc<File>,
+}
+
+impl RunLock {
+    pub fn acquire(work_dir: &Path) -> anyhow::Result<Self> {
+        static HELD: LazyLock<Mutex<HashMap<PathBuf, Weak<File>>>> = LazyLock::new(Mutex::default);
+
+        let dir = fs::create_dir_all(work_dir)
+            .and_then(|()| work_dir.canonicalize())
+            .with_context(|| format!("cannot use the work directory {}", work_dir.display()))?;
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        let file = match held.get(&dir).and_then(Weak::upgrade) {
+            Some(file) => file,
+            None => Arc::new(Self::lock_file(&dir)?),
+        };
+        held.insert(dir, Arc::downgrade(&file));
+        Ok(Self { _file: file })
+    }
+
+    /// The process that holds the lock.
+    pub fn holder(work_dir: &Path) -> Option<String> {
+        let mut file = File::open(work_dir.join("run.lock")).ok()?;
+        let Err(TryLockError::WouldBlock) = file.try_lock_shared() else { return None };
+        let mut owner = String::new();
+        file.read_to_string(&mut owner).ok()?;
+        Some(owner.trim().to_string())
+    }
+
+    fn lock_file(dir: &Path) -> anyhow::Result<File> {
+        let path = dir.join("run.lock");
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("failed to open {}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                let mut owner = String::new();
+                let _ = file.read_to_string(&mut owner);
+                anyhow::bail!(
+                    "another run uses {} (process {}). Wait until it ends, or select a different directory with --work-dir",
+                    dir.display(),
+                    owner.trim()
+                );
+            }
+            Err(TryLockError::Error(err)) => {
+                return Err(err).with_context(|| format!("failed to lock {}", path.display()));
+            }
+        }
+        file.set_len(0)
+            .and_then(|()| writeln!(file, "{}", std::process::id()))
+            .with_context(|| format!("failed to write {}", path.display()))?;
+        Ok(file)
+    }
+}
+
+/// Persistent SQLite state store for AE runs, item checkpoints, and settings.
 #[derive(Debug)]
 pub struct StateDb {
     conn: rusqlite::Connection,
+    /// Directory of the database. Output paths are stored relative to it, so that the results stay
+    /// valid when the directory moves, or when a container mounts it at another path.
+    root: PathBuf,
 }
 
 impl StateDb {
@@ -157,7 +194,9 @@ impl StateDb {
             .with_context(|| format!("failed to open SQLite state DB at {}", path.display()))?;
         configure_connection(&conn, true)?;
         init_schema(&mut conn)?;
-        Ok(Self { conn })
+        let path = std::path::absolute(path)?;
+        let root = path.parent().unwrap_or(Path::new("/")).to_path_buf();
+        Ok(Self { conn, root })
     }
 
     /// Open an ephemeral in-memory SQLite database with the full schema initialized.
@@ -166,7 +205,7 @@ impl StateDb {
             Connection::open_in_memory().context("failed to open in-memory SQLite state DB")?;
         configure_connection(&conn, false)?;
         init_schema(&mut conn)?;
-        Ok(Self { conn })
+        Ok(Self { conn, root: PathBuf::new() })
     }
 
     /// Record the start of a dataset evaluation run and return its `runs.id`.
@@ -240,8 +279,8 @@ impl StateDb {
                 "INSERT INTO stage_checkpoints (
                     dataset, mode, stage_id, item_key, status,
                     started_at, finished_at, wall_seconds, exit_code,
-                    output_path, sha256, error_msg
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, NULL, NULL, NULL)
+                    output_path, output_bytes, sha256, error_msg
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
                  ON CONFLICT(dataset, mode, stage_id, item_key) DO UPDATE SET
                     status = excluded.status,
                     started_at = excluded.started_at,
@@ -249,6 +288,7 @@ impl StateDb {
                     wall_seconds = NULL,
                     exit_code = NULL,
                     output_path = NULL,
+                    output_bytes = NULL,
                     sha256 = NULL,
                     error_msg = NULL",
                 params![
@@ -268,8 +308,8 @@ impl StateDb {
         Ok(())
     }
 
-    /// Persist a finished (or updated) checkpoint record, preserving an existing `started_at`
-    /// timestamp when `rec.started_at` is `None`.
+    /// Persist a finished (or updated) checkpoint record with the current size of its output,
+    /// preserving an existing `started_at` timestamp when `rec.started_at` is `None`.
     pub fn mark_item_finished(&self, rec: &CheckpointRecord) -> anyhow::Result<()> {
         let started_at = rec.started_at.map(|dt| dt.to_rfc3339());
         let finished_at = rec
@@ -282,14 +322,16 @@ impl StateDb {
                 .then(Utc::now)
             })
             .map(|dt| dt.to_rfc3339());
+        let output = rec.output_path.as_deref().map(std::path::absolute).transpose()?;
+        let output_bytes = output.as_ref().and_then(|path| fs::metadata(path).ok()).map(|meta| meta.len());
 
         self.conn
             .execute(
                 "INSERT INTO stage_checkpoints (
                     dataset, mode, stage_id, item_key, status,
                     started_at, finished_at, wall_seconds, exit_code,
-                    output_path, sha256, error_msg
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                    output_path, output_bytes, sha256, error_msg
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT(dataset, mode, stage_id, item_key) DO UPDATE SET
                     status = excluded.status,
                     started_at = COALESCE(excluded.started_at, stage_checkpoints.started_at),
@@ -297,6 +339,7 @@ impl StateDb {
                     wall_seconds = excluded.wall_seconds,
                     exit_code = excluded.exit_code,
                     output_path = excluded.output_path,
+                    output_bytes = excluded.output_bytes,
                     sha256 = excluded.sha256,
                     error_msg = excluded.error_msg",
                 params![
@@ -309,7 +352,10 @@ impl StateDb {
                     finished_at,
                     rec.wall_seconds,
                     rec.exit_code,
-                    rec.output_path,
+                    output.as_deref().map(|path| {
+                        path.strip_prefix(&self.root).unwrap_or(path).to_string_lossy()
+                    }),
+                    output_bytes,
                     rec.sha256,
                     rec.error_msg,
                 ],
@@ -355,8 +401,8 @@ impl StateDb {
         Ok(())
     }
 
-    /// Return `true` only if the item is recorded as [`StageStatus::Completed`] and, when
-    /// `output_path` is `Some`, that path currently exists on disk.
+    /// Return `true` if the item is completed and its output, if it has one, is unchanged: a file
+    /// with the recorded size and SHA-256 digest. Large outputs have no digest.
     pub fn is_item_completed(
         &self,
         dataset: DatasetId,
@@ -364,14 +410,15 @@ impl StateDb {
         stage_id: &str,
         item_key: &str,
     ) -> anyhow::Result<bool> {
-        let row: Option<(String, Option<String>)> = self
+        let row = self
             .conn
             .query_row(
-                "SELECT status, output_path
-                 FROM stage_checkpoints
-                 WHERE dataset = ?1 AND mode = ?2 AND stage_id = ?3 AND item_key = ?4",
+                &format!(
+                    "SELECT {CHECKPOINT_COLUMNS} FROM stage_checkpoints
+                     WHERE dataset = ?1 AND mode = ?2 AND stage_id = ?3 AND item_key = ?4"
+                ),
                 params![dataset.as_str(), mode.as_str(), stage_id, item_key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                RawCheckpointRow::from_row,
             )
             .optional()
             .with_context(|| {
@@ -379,23 +426,20 @@ impl StateDb {
                     "failed to query checkpoint status for {dataset}/{mode}/{stage_id}/{item_key}"
                 )
             })?;
-
-        let Some((status_raw, output_path)) = row else {
+        let Some(record) = row.map(|row| row.into_record(&self.root)).transpose()? else {
             return Ok(false);
         };
-
-        let status: StageStatus = parse_enum("stage_checkpoints.status", status_raw)?;
-        if status != StageStatus::Completed {
-            return Ok(false);
-        }
-
-        match output_path {
-            Some(path) => Ok(Path::new(&path).exists()),
-            None => Ok(true),
-        }
+        Ok(record.status == StageStatus::Completed
+            && match (&record.output_path, &record.sha256) {
+                (Some(path), Some(digest)) => {
+                    sha256_file(Path::new(path)).is_ok_and(|actual| actual == *digest)
+                }
+                _ => true,
+            })
     }
 
     /// Load all checkpoint records for a single `(dataset, mode, stage_id)`, ordered by `item_key`.
+    /// A completed item is `pending` again when its output is missing or has another size.
     pub fn load_stage_checkpoints(
         &self,
         dataset: DatasetId,
@@ -405,12 +449,11 @@ impl StateDb {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT dataset, mode, stage_id, item_key, status,
-                        started_at, finished_at, wall_seconds, exit_code,
-                        output_path, sha256, error_msg
-                 FROM stage_checkpoints
-                 WHERE dataset = ?1 AND mode = ?2 AND stage_id = ?3
-                 ORDER BY item_key ASC",
+                &format!(
+                    "SELECT {CHECKPOINT_COLUMNS} FROM stage_checkpoints
+                     WHERE dataset = ?1 AND mode = ?2 AND stage_id = ?3
+                     ORDER BY item_key ASC"
+                ),
             )
             .context("failed to prepare load_stage_checkpoints query")?;
 
@@ -427,11 +470,12 @@ impl StateDb {
 
         raw_rows
             .into_iter()
-            .map(RawCheckpointRow::into_record)
+            .map(|row| row.into_record(&self.root))
             .collect()
     }
 
-    /// Load all checkpoint records for `(dataset, mode)`, ordered by `(stage_id, item_key)`.
+    /// Load all checkpoint records for `(dataset, mode)`, ordered by `(stage_id, item_key)`, as in
+    /// [`StateDb::load_stage_checkpoints`].
     pub fn load_dataset_checkpoints(
         &self,
         dataset: DatasetId,
@@ -440,12 +484,11 @@ impl StateDb {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT dataset, mode, stage_id, item_key, status,
-                        started_at, finished_at, wall_seconds, exit_code,
-                        output_path, sha256, error_msg
-                 FROM stage_checkpoints
-                 WHERE dataset = ?1 AND mode = ?2
-                 ORDER BY stage_id ASC, item_key ASC",
+                &format!(
+                    "SELECT {CHECKPOINT_COLUMNS} FROM stage_checkpoints
+                     WHERE dataset = ?1 AND mode = ?2
+                     ORDER BY stage_id ASC, item_key ASC"
+                ),
             )
             .context("failed to prepare load_dataset_checkpoints query")?;
 
@@ -462,7 +505,7 @@ impl StateDb {
 
         raw_rows
             .into_iter()
-            .map(RawCheckpointRow::into_record)
+            .map(|row| row.into_record(&self.root))
             .collect()
     }
 
@@ -484,8 +527,8 @@ impl StateDb {
         Ok(deleted)
     }
 
-    /// Atomically delete all checkpoint records and cached metrics for `(dataset, mode)`,
-    /// returning the number of deleted checkpoint records.
+    /// Atomically delete all checkpoint records for `(dataset, mode)`, returning the number of
+    /// deleted checkpoint records. `datasets::runner::reset_dataset` also deletes the outputs.
     pub fn reset_dataset(&self, dataset: DatasetId, mode: RunMode) -> anyhow::Result<usize> {
         let tx = self
             .unchecked_immediate_tx()
@@ -498,186 +541,9 @@ impl StateDb {
             )
             .with_context(|| format!("failed to delete checkpoints for {dataset}/{mode}"))?;
 
-        tx.execute(
-            "DELETE FROM metrics WHERE dataset = ?1 AND mode = ?2",
-            params![dataset.as_str(), mode.as_str()],
-        )
-        .with_context(|| format!("failed to delete metrics for {dataset}/{mode}"))?;
-
         tx.commit()
             .with_context(|| format!("failed to commit reset_dataset for {dataset}/{mode}"))?;
         Ok(deleted_checkpoints)
-    }
-
-    /// Atomically replace all stored metrics for `(dataset, mode)` inside a single transaction.
-    pub fn save_metrics(
-        &self,
-        dataset: DatasetId,
-        mode: RunMode,
-        metrics: &[MetricComparison],
-    ) -> anyhow::Result<()> {
-        let tx = self
-            .unchecked_immediate_tx()
-            .context("failed to begin save_metrics transaction")?;
-
-        tx.execute(
-            "DELETE FROM metrics WHERE dataset = ?1 AND mode = ?2",
-            params![dataset.as_str(), mode.as_str()],
-        )
-        .with_context(|| format!("failed to clear prior metrics for {dataset}/{mode}"))?;
-
-        let recorded_at = Utc::now().to_rfc3339();
-        {
-            let mut stmt = tx
-                .prepare(
-                    "INSERT INTO metrics (
-                        dataset, mode, metric_name, scope,
-                        reproduced, reference, unit, delta,
-                        verdict, explanation, is_partial, recorded_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                )
-                .context("failed to prepare metrics insert statement")?;
-
-            for metric in metrics {
-                stmt.execute(params![
-                    dataset.as_str(),
-                    mode.as_str(),
-                    metric.metric_name,
-                    metric.scope,
-                    metric.reproduced,
-                    metric.reference,
-                    metric.unit,
-                    metric.delta,
-                    metric.verdict.as_str(),
-                    metric.explanation,
-                    i64::from(metric.is_partial),
-                    recorded_at,
-                ])
-                .with_context(|| {
-                    format!(
-                        "failed to insert metric `{}` for {dataset}/{mode}",
-                        metric.metric_name
-                    )
-                })?;
-            }
-        }
-
-        tx.commit()
-            .with_context(|| format!("failed to commit save_metrics for {dataset}/{mode}"))?;
-        Ok(())
-    }
-
-    /// Load all stored metrics for `(dataset, mode)` in insertion order.
-    pub fn load_metrics(
-        &self,
-        dataset: DatasetId,
-        mode: RunMode,
-    ) -> anyhow::Result<Vec<MetricComparison>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT dataset, mode, metric_name, scope,
-                        reproduced, reference, unit, delta,
-                        verdict, explanation, is_partial
-                 FROM metrics
-                 WHERE dataset = ?1 AND mode = ?2
-                 ORDER BY id ASC",
-            )
-            .context("failed to prepare load_metrics query")?;
-
-        let raw_rows = stmt
-            .query_map(
-                params![dataset.as_str(), mode.as_str()],
-                RawMetricRow::from_row,
-            )
-            .with_context(|| format!("failed to execute load_metrics for {dataset}/{mode}"))?
-            .collect::<Result<Vec<_>, _>>()
-            .context("failed to read metrics rows")?;
-
-        raw_rows
-            .into_iter()
-            .map(RawMetricRow::into_metric)
-            .collect()
-    }
-
-    /// Upsert a plot artifact entry for `(artifact.dataset, artifact.id)`.
-    pub fn save_plot_artifact(&self, artifact: &PlotArtifact) -> anyhow::Result<()> {
-        let updated_at = Utc::now().to_rfc3339();
-        let reference_png = opt_path_to_str(
-            "plot_artifacts.reference_png",
-            artifact.reference_png.as_deref(),
-        )?;
-        let reproduced_png = opt_path_to_str(
-            "plot_artifacts.reproduced_png",
-            artifact.reproduced_png.as_deref(),
-        )?;
-        let reference_pdf = opt_path_to_str(
-            "plot_artifacts.reference_pdf",
-            artifact.reference_pdf.as_deref(),
-        )?;
-        let reproduced_pdf = opt_path_to_str(
-            "plot_artifacts.reproduced_pdf",
-            artifact.reproduced_pdf.as_deref(),
-        )?;
-
-        self.conn
-            .execute(
-                "INSERT INTO plot_artifacts (
-                    dataset, id, title, caption,
-                    reference_png, reproduced_png, reference_pdf, reproduced_pdf, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(dataset, id) DO UPDATE SET
-                    title = excluded.title,
-                    caption = excluded.caption,
-                    reference_png = excluded.reference_png,
-                    reproduced_png = excluded.reproduced_png,
-                    reference_pdf = excluded.reference_pdf,
-                    reproduced_pdf = excluded.reproduced_pdf,
-                    updated_at = excluded.updated_at",
-                params![
-                    artifact.dataset.as_str(),
-                    artifact.id,
-                    artifact.title,
-                    artifact.caption,
-                    reference_png,
-                    reproduced_png,
-                    reference_pdf,
-                    reproduced_pdf,
-                    updated_at,
-                ],
-            )
-            .with_context(|| {
-                format!(
-                    "failed to save plot artifact `{}` for dataset {}",
-                    artifact.id, artifact.dataset
-                )
-            })?;
-        Ok(())
-    }
-
-    /// Load all plot artifacts for `dataset`, ordered by `id`.
-    pub fn load_plot_artifacts(&self, dataset: DatasetId) -> anyhow::Result<Vec<PlotArtifact>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT dataset, id, title, caption,
-                        reference_png, reproduced_png, reference_pdf, reproduced_pdf
-                 FROM plot_artifacts
-                 WHERE dataset = ?1
-                 ORDER BY id ASC",
-            )
-            .context("failed to prepare load_plot_artifacts query")?;
-
-        let raw_rows = stmt
-            .query_map(params![dataset.as_str()], RawPlotRow::from_row)
-            .with_context(|| format!("failed to execute load_plot_artifacts for {dataset}"))?
-            .collect::<Result<Vec<_>, _>>()
-            .context("failed to read plot_artifacts rows")?;
-
-        raw_rows
-            .into_iter()
-            .map(RawPlotRow::into_artifact)
-            .collect()
     }
 
     /// Persist [`ParallelConfig`] as JSON in the `settings` table.
@@ -727,6 +593,7 @@ impl StateDb {
 
     /// Mark any stale `running` checkpoint items from an interrupted/crashed prior session back
     /// to `pending` so resume picks them up cleanly. Returns the number of recovered items.
+    /// Hold the [`RunLock`]: without it, the items can belong to a run that is still active.
     pub fn recover_interrupted_items(&self) -> anyhow::Result<usize> {
         let updated = self
             .conn
@@ -831,16 +698,22 @@ fn init_schema(conn: &mut Connection) -> anyhow::Result<()> {
             .context("failed to apply v1 schema migration")?;
         let now = Utc::now().to_rfc3339();
         tx.execute(
+            "INSERT OR IGNORE INTO schema_meta (key, value) VALUES (?1, ?2)",
+            params!["created_at", now],
+        )
+        .context("failed to store created_at in schema_meta")?;
+    }
+    if current_version < 2 {
+        tx.execute_batch(MIGRATION_V2_SQL)
+            .context("failed to apply v2 schema migration")?;
+    }
+    if current_version < CURRENT_SCHEMA_VERSION {
+        tx.execute(
             "INSERT INTO schema_meta (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![SCHEMA_VERSION_KEY, CURRENT_SCHEMA_VERSION.to_string()],
         )
         .context("failed to store schema_version in schema_meta")?;
-        tx.execute(
-            "INSERT OR IGNORE INTO schema_meta (key, value) VALUES (?1, ?2)",
-            params!["created_at", now],
-        )
-        .context("failed to store created_at in schema_meta")?;
     }
 
     tx.commit()
@@ -881,22 +754,6 @@ fn parse_timestamp(
     .transpose()
 }
 
-fn opt_path_to_str<'a>(
-    column: &'static str,
-    path: Option<&'a Path>,
-) -> anyhow::Result<Option<&'a str>> {
-    path.map(|p| {
-        p.to_str().ok_or_else(|| {
-            DbError::NonUtf8Path {
-                column,
-                path: p.to_path_buf(),
-            }
-            .into()
-        })
-    })
-    .transpose()
-}
-
 fn encode_hex(bytes: &[u8]) -> String {
     const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -906,6 +763,10 @@ fn encode_hex(bytes: &[u8]) -> String {
     }
     out
 }
+
+/// Columns of [`RawCheckpointRow`], in the order that `from_row` reads them.
+const CHECKPOINT_COLUMNS: &str = "dataset, mode, stage_id, item_key, status, started_at, \
+     finished_at, wall_seconds, exit_code, output_path, output_bytes, sha256, error_msg";
 
 struct RawCheckpointRow {
     dataset: String,
@@ -918,6 +779,7 @@ struct RawCheckpointRow {
     wall_seconds: Option<f64>,
     exit_code: Option<i32>,
     output_path: Option<String>,
+    output_bytes: Option<u64>,
     sha256: Option<String>,
     error_msg: Option<String>,
 }
@@ -935,120 +797,51 @@ impl RawCheckpointRow {
             wall_seconds: row.get(7)?,
             exit_code: row.get(8)?,
             output_path: row.get(9)?,
-            sha256: row.get(10)?,
-            error_msg: row.get(11)?,
+            output_bytes: row.get(10)?,
+            sha256: row.get(11)?,
+            error_msg: row.get(12)?,
         })
     }
 
-    fn into_record(self) -> anyhow::Result<CheckpointRecord> {
+    /// The record of an item whose output is in `root`, the directory of the database.
+    fn into_record(self, root: &Path) -> anyhow::Result<CheckpointRecord> {
+        let output_path = self.output_path.map(|path| root.join(path));
+        let mut status = parse_enum("stage_checkpoints.status", self.status)?;
+        if status == StageStatus::Completed
+            && let Some(path) = &output_path
+        {
+            // An absolute path can point to the original of a copied directory.
+            let present = path.starts_with(root)
+                && fs::metadata(path).is_ok_and(|meta| {
+                    meta.is_file() && self.output_bytes.is_none_or(|bytes| bytes == meta.len())
+                });
+            if !present {
+                status = StageStatus::Pending;
+            }
+        }
         Ok(CheckpointRecord {
             dataset: parse_enum("stage_checkpoints.dataset", self.dataset)?,
             mode: parse_enum("stage_checkpoints.mode", self.mode)?,
             stage_id: self.stage_id,
             item_key: self.item_key,
-            status: parse_enum("stage_checkpoints.status", self.status)?,
+            status,
             started_at: parse_timestamp("stage_checkpoints.started_at", self.started_at)?,
             finished_at: parse_timestamp("stage_checkpoints.finished_at", self.finished_at)?,
             wall_seconds: self.wall_seconds,
             exit_code: self.exit_code,
-            output_path: self.output_path,
+            output_path: output_path.map(|path| path.to_string_lossy().into_owned()),
             sha256: self.sha256,
             error_msg: self.error_msg,
         })
     }
 }
 
-struct RawMetricRow {
-    dataset: String,
-    mode: String,
-    metric_name: String,
-    scope: String,
-    reproduced: Option<f64>,
-    reference: Option<f64>,
-    unit: String,
-    delta: Option<f64>,
-    verdict: String,
-    explanation: String,
-    is_partial: i64,
-}
-
-impl RawMetricRow {
-    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
-        Ok(Self {
-            dataset: row.get(0)?,
-            mode: row.get(1)?,
-            metric_name: row.get(2)?,
-            scope: row.get(3)?,
-            reproduced: row.get(4)?,
-            reference: row.get(5)?,
-            unit: row.get(6)?,
-            delta: row.get(7)?,
-            verdict: row.get(8)?,
-            explanation: row.get(9)?,
-            is_partial: row.get(10)?,
-        })
-    }
-
-    fn into_metric(self) -> anyhow::Result<MetricComparison> {
-        Ok(MetricComparison {
-            dataset: parse_enum("metrics.dataset", self.dataset)?,
-            mode: parse_enum("metrics.mode", self.mode)?,
-            metric_name: self.metric_name,
-            scope: self.scope,
-            reproduced: self.reproduced,
-            reference: self.reference,
-            unit: self.unit,
-            delta: self.delta,
-            verdict: parse_enum("metrics.verdict", self.verdict)?,
-            explanation: self.explanation,
-            is_partial: self.is_partial != 0,
-        })
-    }
-}
-
-struct RawPlotRow {
-    dataset: String,
-    id: String,
-    title: String,
-    caption: String,
-    reference_png: Option<String>,
-    reproduced_png: Option<String>,
-    reference_pdf: Option<String>,
-    reproduced_pdf: Option<String>,
-}
-
-impl RawPlotRow {
-    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
-        Ok(Self {
-            dataset: row.get(0)?,
-            id: row.get(1)?,
-            title: row.get(2)?,
-            caption: row.get(3)?,
-            reference_png: row.get(4)?,
-            reproduced_png: row.get(5)?,
-            reference_pdf: row.get(6)?,
-            reproduced_pdf: row.get(7)?,
-        })
-    }
-
-    fn into_artifact(self) -> anyhow::Result<PlotArtifact> {
-        Ok(PlotArtifact {
-            dataset: parse_enum("plot_artifacts.dataset", self.dataset)?,
-            id: self.id,
-            title: self.title,
-            caption: self.caption,
-            reference_png: self.reference_png.map(PathBuf::from),
-            reproduced_png: self.reproduced_png.map(PathBuf::from),
-            reference_pdf: self.reference_pdf.map(PathBuf::from),
-            reproduced_pdf: self.reproduced_pdf.map(PathBuf::from),
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
-    use crate::types::{MetricVerdict, ToolStatus};
+    use crate::types::ToolStatus;
     use tempfile::TempDir;
 
     fn sample_env() -> EnvInfo {
@@ -1126,8 +919,6 @@ mod tests {
         assert_eq!(
             tables,
             vec![
-                "metrics",
-                "plot_artifacts",
                 "runs",
                 "schema_meta",
                 "settings",
@@ -1376,151 +1167,6 @@ mod tests {
     }
 
     #[test]
-    fn metrics_atomic_replace_and_roundtrip() -> anyhow::Result<()> {
-        let db = StateDb::open_in_memory()?;
-
-        let initial = vec![
-            MetricComparison {
-                dataset: DatasetId::Associativity,
-                mode: RunMode::Quick,
-                metric_name: "mean_abs_error".to_owned(),
-                scope: "4-way".to_owned(),
-                reproduced: Some(0.0112),
-                reference: Some(0.0110),
-                unit: "miss-ratio".to_owned(),
-                delta: Some(0.0002),
-                verdict: MetricVerdict::WithinTolerance,
-                explanation: "Within 0.001 tolerance".to_owned(),
-                is_partial: true,
-            },
-            MetricComparison {
-                dataset: DatasetId::Associativity,
-                mode: RunMode::Quick,
-                metric_name: "max_error".to_owned(),
-                scope: "12-way".to_owned(),
-                reproduced: None,
-                reference: Some(0.031),
-                unit: "miss-ratio".to_owned(),
-                delta: None,
-                verdict: MetricVerdict::Partial,
-                explanation: "Pending remaining kernels".to_owned(),
-                is_partial: true,
-            },
-        ];
-
-        db.save_metrics(DatasetId::Associativity, RunMode::Quick, &initial)?;
-        let loaded = db.load_metrics(DatasetId::Associativity, RunMode::Quick)?;
-        assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded[0].metric_name, "mean_abs_error");
-        assert_eq!(loaded[0].reproduced, Some(0.0112));
-        assert_eq!(loaded[0].verdict, MetricVerdict::WithinTolerance);
-        assert!(loaded[0].is_partial);
-        assert_eq!(loaded[1].reproduced, None);
-        assert_eq!(loaded[1].verdict, MetricVerdict::Partial);
-
-        // Save a metric in Full mode to verify Quick replacement does not affect Full.
-        let full_metrics = vec![MetricComparison {
-            dataset: DatasetId::Associativity,
-            mode: RunMode::Full,
-            metric_name: "full_mae".to_owned(),
-            scope: "all".to_owned(),
-            reproduced: Some(0.009),
-            reference: Some(0.009),
-            unit: "miss-ratio".to_owned(),
-            delta: Some(0.0),
-            verdict: MetricVerdict::Match,
-            explanation: "Exact match".to_owned(),
-            is_partial: false,
-        }];
-        db.save_metrics(DatasetId::Associativity, RunMode::Full, &full_metrics)?;
-
-        // Replace Quick metrics with a single finalized metric.
-        let replacement = vec![MetricComparison {
-            dataset: DatasetId::Associativity,
-            mode: RunMode::Quick,
-            metric_name: "mean_abs_error".to_owned(),
-            scope: "all".to_owned(),
-            reproduced: Some(0.0105),
-            reference: Some(0.0105),
-            unit: "miss-ratio".to_owned(),
-            delta: Some(0.0),
-            verdict: MetricVerdict::Match,
-            explanation: "Exact match".to_owned(),
-            is_partial: false,
-        }];
-        db.save_metrics(DatasetId::Associativity, RunMode::Quick, &replacement)?;
-
-        let quick_loaded = db.load_metrics(DatasetId::Associativity, RunMode::Quick)?;
-        assert_eq!(quick_loaded.len(), 1);
-        assert_eq!(quick_loaded[0].scope, "all");
-        assert!(!quick_loaded[0].is_partial);
-        assert_eq!(quick_loaded[0].verdict, MetricVerdict::Match);
-
-        let full_loaded = db.load_metrics(DatasetId::Associativity, RunMode::Full)?;
-        assert_eq!(full_loaded.len(), 1);
-        assert_eq!(full_loaded[0].metric_name, "full_mae");
-
-        Ok(())
-    }
-
-    #[test]
-    fn plot_artifact_save_upsert_and_load() -> anyhow::Result<()> {
-        let db = StateDb::open_in_memory()?;
-
-        let art1 = PlotArtifact {
-            dataset: DatasetId::FaAccuracy,
-            id: "fig_fa_heatmap".to_owned(),
-            title: "FA Accuracy Heatmap".to_owned(),
-            caption: "Initial caption".to_owned(),
-            reference_png: Some(PathBuf::from("/ref/fa_heatmap.png")),
-            reproduced_png: None,
-            reference_pdf: Some(PathBuf::from("/ref/fa_heatmap.pdf")),
-            reproduced_pdf: None,
-        };
-        db.save_plot_artifact(&art1)?;
-
-        let art2 = PlotArtifact {
-            dataset: DatasetId::HwCounters,
-            id: "fig_x925".to_owned(),
-            title: "X925 PMU".to_owned(),
-            caption: "ARM PMU refills".to_owned(),
-            reference_png: Some(PathBuf::from("/ref/x925.png")),
-            reproduced_png: None,
-            reference_pdf: None,
-            reproduced_pdf: None,
-        };
-        db.save_plot_artifact(&art2)?;
-
-        // Upsert art1 with reproduced outputs.
-        let art1_updated = PlotArtifact {
-            caption: "Updated with reproduced plot".to_owned(),
-            reproduced_png: Some(PathBuf::from("/out/fa_heatmap.png")),
-            reproduced_pdf: Some(PathBuf::from("/out/fa_heatmap.pdf")),
-            ..art1
-        };
-        db.save_plot_artifact(&art1_updated)?;
-
-        let fa_plots = db.load_plot_artifacts(DatasetId::FaAccuracy)?;
-        assert_eq!(fa_plots.len(), 1);
-        assert_eq!(fa_plots[0].id, "fig_fa_heatmap");
-        assert_eq!(fa_plots[0].caption, "Updated with reproduced plot");
-        assert_eq!(
-            fa_plots[0].reproduced_png.as_deref(),
-            Some(Path::new("/out/fa_heatmap.png"))
-        );
-        assert_eq!(
-            fa_plots[0].reproduced_pdf.as_deref(),
-            Some(Path::new("/out/fa_heatmap.pdf"))
-        );
-
-        let hw_plots = db.load_plot_artifacts(DatasetId::HwCounters)?;
-        assert_eq!(hw_plots.len(), 1);
-        assert_eq!(hw_plots[0].id, "fig_x925");
-
-        Ok(())
-    }
-
-    #[test]
     fn settings_and_parallel_config_persistence() -> anyhow::Result<()> {
         let db = StateDb::open_in_memory()?;
 
@@ -1577,6 +1223,74 @@ mod tests {
 
         assert!(sha256_file(&dir.path().join("does-not-exist.bin")).is_err());
 
+        Ok(())
+    }
+
+    #[test]
+    fn results_stay_valid_in_a_moved_directory_until_an_output_changes() -> anyhow::Result<()> {
+        let parent = TempDir::new()?;
+        let (old, new) = (parent.path().join("old"), parent.path().join("new"));
+        let completed = |dir: &Path| {
+            StateDb::open(&dir.join("state.db"))?
+                .is_item_completed(DatasetId::Cost, RunMode::Quick, "scale", "gemm")
+        };
+        let db = StateDb::open(&old.join("state.db"))?;
+        let output = old.join("gemm.csv");
+        fs::write(&output, "1.25")?;
+        db.mark_item_finished(&CheckpointRecord {
+            dataset: DatasetId::Cost,
+            mode: RunMode::Quick,
+            stage_id: "scale".to_owned(),
+            item_key: "gemm".to_owned(),
+            status: StageStatus::Completed,
+            started_at: None,
+            finished_at: None,
+            wall_seconds: None,
+            exit_code: None,
+            output_path: Some(output.to_string_lossy().into_owned()),
+            sha256: Some(sha256_file(&output)?),
+            error_msg: None,
+        })?;
+        drop(db);
+        fs::rename(&old, &new)?;
+        assert!(completed(&new)?);
+
+        // A database of schema version 1 has absolute paths.
+        let store_path = |path: &Path| {
+            StateDb::open(&new.join("state.db"))?
+                .conn
+                .execute("UPDATE stage_checkpoints SET output_path = ?1", [path.to_str()])
+                .map_err(anyhow::Error::from)
+        };
+        store_path(&new.join("gemm.csv"))?;
+        assert!(completed(&new)?);
+        let outside = parent.path().join("gemm.csv");
+        fs::copy(new.join("gemm.csv"), &outside)?;
+        store_path(&outside)?;
+        assert!(!completed(&new)?);
+
+        store_path(Path::new("gemm.csv"))?;
+        fs::write(new.join("gemm.csv"), "9.25")?;
+        assert!(!completed(&new)?);
+        Ok(())
+    }
+
+    #[test]
+    fn only_one_process_can_lock_a_work_directory() -> anyhow::Result<()> {
+        // Another open file acts like another process.
+        let ours = TempDir::new()?;
+        let first = RunLock::acquire(ours.path())?;
+        let _second = RunLock::acquire(ours.path())?;
+        drop(first);
+        let other = File::open(ours.path().join("run.lock"))?;
+        assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+
+        let theirs = TempDir::new()?;
+        fs::write(theirs.path().join("run.lock"), "4242\n")?;
+        let other = File::open(theirs.path().join("run.lock"))?;
+        other.try_lock()?;
+        let err = RunLock::acquire(theirs.path()).expect_err("the directory is in use");
+        assert!(err.to_string().contains("process 4242"));
         Ok(())
     }
 }

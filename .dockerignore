@@ -2,5 +2,9 @@ target
 **/target
 .git
 results
+result
+result-*
+ae-work
+**/__pycache__
 *.log
 container/*.log

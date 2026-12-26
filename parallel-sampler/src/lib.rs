@@ -131,6 +131,7 @@ mod tests {
             seed: 0xC0FFEE,
             binner: Binner::default(),
             track_distance: true,
+            data_filter: None,
         }
     }
 

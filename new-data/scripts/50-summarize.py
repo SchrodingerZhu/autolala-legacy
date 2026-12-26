@@ -7,7 +7,7 @@ Outputs tables/curves.csv       long table: every (kernel, source, size) point
         tables/errors.csv       per (suite, kernel, simulator) error statistics
         tables/agreement.csv    Cachegrind vs Dinero at their common sizes
         tables/suite-summary.csv
-        README.md               rendered from templates/summary.md.j2
+        README.md               rendered from templates/summary.md.j2, for all kernels only
 
 The model's miss-ratio curve is a right-continuous step function of the cache
 size in lines: for C lines the predicted ratio is r_i with t_i <= C < t_{i+1}
@@ -166,6 +166,8 @@ def main():
                     "max_miss_diff": max(dm), "max_ratio_diff_pp": max(dr),
                 })
         per_suite[suite] = suite_errs
+    if not errors:
+        sys.exit(f"no kernel in {ROOT} has a prediction and a simulation")
 
     with open(tables / "curves.csv", "w", newline="") as f:
         w = csv.writer(f)
@@ -205,6 +207,10 @@ def main():
         w.writeheader()
         for s in summary:
             w.writerow({k: (f"{v:.4f}" if isinstance(v, float) else v) for k, v in s.items()})
+
+    if len(models) < len(env["einsum"]) + len(env["polybench"]):
+        print(f"[summarize] wrote {tables}/*.csv for {len(models)} kernels")
+        return
 
     # --- auxiliary inputs for the report -----------------------------------
     timing = {}

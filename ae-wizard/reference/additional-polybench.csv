@@ -1,0 +1,11 @@
+kernel,derivation_seconds,mean_error_pp,median_error_pp,max_error_pp
+jacobi-1d,1.0,0.175,0.001,9.23
+adi,2.3,1.739,0.001,43.69
+2mm,2.7,0.465,0.0,12.21
+durbin,4.9,0.887,0.04,36.48
+deriche,8.3,2.312,0.0,26.25
+jacobi-2d,6.9,0.472,0.0,16.6
+fdtd-2d,11.4,0.784,0.0,26.66
+nussinov,103.9,0.976,0.068,9.83
+ludcmp,116.4,1.072,0.148,11.55
+heat-3d,267.8,0.903,0.0,32.3

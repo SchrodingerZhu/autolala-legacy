@@ -7,7 +7,7 @@ on T pinned pthreads, each thread records (cycle counter, reference, block)
 in a thread-local buffer, and the traces are merged by cycle counter.
 """
 from pathlib import Path
-import os
+import json, os
 
 HERE = Path(__file__).resolve().parent
 PHW = HERE.parent                       # new-data/parallel-hw
@@ -23,6 +23,13 @@ RUNNER = Path(os.environ.get("RUNNER", REPO / "target" / "release" / "cachegrind
 REPLAY = Path(os.environ.get("REPLAY", REPO / "target" / "release" / "psample-replay"))
 ANALYZER = Path(os.environ.get("ANALYZER", REPO / "target" / "release" / "analyzer"))
 
+
+def selected(variable, values):
+    """The `values` that the comma-separated environment variable names, or all of them."""
+    names = os.environ.get(variable)
+    return values if names is None else [v for v in values if str(v) in names.split(",")]
+
+
 KERNELS = [
     ("gemm", "gemm_512.mlir", "dense matrix product, 512^3"),
     ("syrk", "syrk_512.mlir", "symmetric rank-k update (triangular), 512x512"),
@@ -33,9 +40,10 @@ KERNELS = [
     ("convolution", "convolution.mlir", "2-D convolution, 16-tap filter, 497^2"),
     ("batch_matmul", "batch_matmul_512.mlir", "batched matrix product, 512 x 64^3"),
 ]
-KERNEL_NAMES = [k for k, _, _ in KERNELS]
+KERNEL_NAMES = selected("PARALLEL_HW_KERNELS", [k for k, _, _ in KERNELS])
+KERNELS = [k for k in KERNELS if k[0] in KERNEL_NAMES]
 KERNEL_FILES = {k: f for k, f, _ in KERNELS}
-THREADS = [2, 4, 8]                     # pinned to one physical core each (no SMT siblings)
+THREADS = selected("PARALLEL_HW_THREADS", [2, 4, 8])  # pinned to one physical core each (no SMT siblings)
 # T = 16 was measured too (raw/, traces/) but is not reported; T = 1 is never
 # recorded — the sequential order comes from the .seq pass of the lowest-T
 # run (the trace program replays the whole nest single-threaded to a file).
@@ -57,6 +65,17 @@ def model_file(kernel, threads):
 
 def replay_file(kernel, threads):
     return RAW / kernel / f"{kernel}-T{threads}.hw.json"
+
+
+def load_curves(kernel, threads):
+    """The model and the replay of one configuration, or None when one of them is missing."""
+    files = model_file(kernel, threads), replay_file(kernel, threads)
+    if not all(f.exists() for f in files):
+        return None
+    model, replay = (json.loads(f.read_text()) for f in files)
+    if not model["miss_ratio_curve"]["miss_ratio"] or not replay["miss_ratio_curves"]["exact"]:
+        raise ValueError(f"{kernel} with {threads} threads has an empty miss-ratio curve")
+    return model, replay
 
 
 def trace_prefix(kernel, threads):

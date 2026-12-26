@@ -1,26 +1,40 @@
 # AutoLALA
 
-AUTOmatic Loop Asympotic Locality Analysis
+AUTOmatic Loop Asymptotic Locality Analysis
+
+To evaluate the artifact of the ASPLOS '27 paper, read [AE_README.md](AE_README.md).
 
 ## How to Compile
 
-(assume ubuntu)
+Nix supplies all tools:
+
 ```bash
-# install LLVM
+nix --extra-experimental-features 'nix-command flakes' develop
+cargo build --release
+```
+
+Without Nix, on Ubuntu 24.04:
+
+```bash
+# install LLVM and MLIR 22
 wget https://apt.llvm.org/llvm.sh
 chmod +x llvm.sh
-sudo ./llvm.sh 20
+sudo ./llvm.sh 22
+sudo apt install libmlir-22-dev mlir-22-tools libpolly-22-dev libclang-22-dev lld-22 lld
 
-# install build tools
-sudo apt install build-essential cmake autoconf libtool
+# install build tools and libraries
+sudo apt install build-essential cmake ninja-build pkg-config autoconf automake libtool \
+  libgmp-dev libmpfr-dev libmpc-dev libntl-dev \
+  libzstd-dev zlib1g-dev libfreetype-dev libfontconfig-dev
 
 # set environment variables
-export MLIR_SYS_200_PREFIX=/usr/lib/llvm-20
-export TABLEGEN_200_PREFIX=/usr/lib/llvm-20
+export MLIR_SYS_220_PREFIX=/usr/lib/llvm-22
+export TABLEGEN_220_PREFIX=/usr/lib/llvm-22
+export LIBCLANG_PATH=/usr/lib/llvm-22/lib
 
 # build and test
-cargo build --release
-cargo test --release
+cargo build --release -p analyzer
+cargo test --release -p raffine -p analyzer
 ```
 
 ## Recommended development setup (for VSCode)
@@ -32,8 +46,8 @@ cargo test --release
 - Create `.envrc` file at the root of this project
   ```bash
   # .envrc
-  export MLIR_SYS_200_PREFIX=/usr/lib/llvm-20
-  export TABLEGEN_200_PREFIX=/usr/lib/llvm-20
+  export MLIR_SYS_220_PREFIX=/usr/lib/llvm-22
+  export TABLEGEN_220_PREFIX=/usr/lib/llvm-22
   ```
 
 - Install `rust-analyzer` extension for VSCode
@@ -43,20 +57,20 @@ cargo test --release
   ```json
   {
     "rust-analyzer.cargo.extraEnv": {
-        "MLIR_SYS_200_PREFIX" : "/usr/lib/llvm-20",
-        "TABLEGEN_200_PREFIX" : "/usr/lib/llvm-20",
+        "MLIR_SYS_220_PREFIX" : "/usr/lib/llvm-22",
+        "TABLEGEN_220_PREFIX" : "/usr/lib/llvm-22",
     },
     "rust-analyzer.check.extraEnv": {
-        "MLIR_SYS_200_PREFIX" : "/usr/lib/llvm-20",
-        "TABLEGEN_200_PREFIX" : "/usr/lib/llvm-20",
+        "MLIR_SYS_220_PREFIX" : "/usr/lib/llvm-22",
+        "TABLEGEN_220_PREFIX" : "/usr/lib/llvm-22",
     },
     "rust-analyzer.server.extraEnv": {
-        "MLIR_SYS_200_PREFIX" : "/usr/lib/llvm-20",
-        "TABLEGEN_200_PREFIX" : "/usr/lib/llvm-20",
+        "MLIR_SYS_220_PREFIX" : "/usr/lib/llvm-22",
+        "TABLEGEN_220_PREFIX" : "/usr/lib/llvm-22",
     },
     "rust-analyzer.runnables.extraEnv": {
-        "MLIR_SYS_200_PREFIX" : "/usr/lib/llvm-20",
-        "TABLEGEN_200_PREFIX" : "/usr/lib/llvm-20",
+        "MLIR_SYS_220_PREFIX" : "/usr/lib/llvm-22",
+        "TABLEGEN_220_PREFIX" : "/usr/lib/llvm-22",
     },
     "editor.formatOnSave": true,
     "files.insertFinalNewline": true,

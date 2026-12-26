@@ -32,8 +32,6 @@ let
       (lib.fileset.maybeMissing (repoRoot + "/new-data/dinero"))
       (lib.fileset.maybeMissing (repoRoot + "/new-data/predictions"))
       (lib.fileset.maybeMissing (repoRoot + "/new-data/validation"))
-      (lib.fileset.maybeMissing (repoRoot + "/new-data/PRESENTATION.md"))
-      (lib.fileset.maybeMissing (repoRoot + "/new-data/WRITING-GUIDELINES.md"))
       (lib.fileset.maybeMissing (repoRoot + "/new-data/ablation"))
       (lib.fileset.maybeMissing (repoRoot + "/new-data/associativity/figures"))
       (lib.fileset.maybeMissing (repoRoot + "/new-data/associativity/tables"))
@@ -53,7 +51,6 @@ let
       (lib.fileset.maybeMissing (repoRoot + "/new-data/parallel-hw/tables"))
       (lib.fileset.maybeMissing (repoRoot + "/new-data/parallel-hw/traces"))
       (lib.fileset.maybeMissing (repoRoot + "/new-data/parallel-hw/raw"))
-      (lib.fileset.maybeMissing (repoRoot + "/new-data/parallel-hw/MODIFICATION-INSTRUCTION.md"))
       (lib.fileset.fileFilter (f:
         f.hasExt "db"
         || f.hasExt "sqlite"
@@ -83,7 +80,11 @@ let
     mkdir -p "$out/usr/local/bin" "$out/usr/bin" "$out/usr/share" "$out/etc/fonts"
     install -m 0755 "${repoRoot + "/container/entrypoint-ae.sh"}" "$out/usr/local/bin/entrypoint-ae.sh"
     ln -s "${pkgs.time}/bin/time" "$out/usr/bin/time"
-    ln -s "${pkgs.ncurses}/share/terminfo" "$out/usr/share/terminfo"
+    cp -rs --no-preserve=mode "${pkgs.ncurses}/share/terminfo" "$out/usr/share/terminfo"
+    # kitty and Ghostty set TERM to names that the ncurses database does not have.
+    for name in kitty ghostty; do
+      ln -s "../''${name:0:1}/$name" "$out/usr/share/terminfo/x/xterm-$name"
+    done
     ln -s "${fontconfigFile}" "$out/etc/fonts/fonts.conf"
   '';
 
@@ -91,6 +92,7 @@ let
     pkgs.dockerTools.usrBinEnv
     pkgs.dockerTools.caCertificates
     pkgs.dockerTools.fakeNss
+    pkgs.tini
     ae-runtime-env
     autolala-bins
     autolalaAeAssets
@@ -126,15 +128,15 @@ pkgs.dockerTools.buildLayeredImage {
   '';
 
   config = {
-    Entrypoint = [ "/usr/local/bin/entrypoint-ae.sh" ];
+    # tini is process 1: it forwards signals and collects the helper processes that end late.
+    Entrypoint = [ "/bin/tini" "--" "/usr/local/bin/entrypoint-ae.sh" ];
     Cmd = [ ];
+    # No volume declaration: the entrypoint tells the user when /work is not mounted.
     WorkingDir = "/work";
-    Volumes = {
-      "/work" = { };
-    };
     Env = [
       "AUTOLALA_AE_ROOT=/opt/autolala"
       "AUTOLALA_AE_WORK_DIR=/work"
+      "LANG=C.UTF-8"
       "TERM=xterm-256color"
       "COLORTERM=truecolor"
       "SYMBOLICA_HIDE_BANNER=1"

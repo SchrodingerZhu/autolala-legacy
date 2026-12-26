@@ -1,296 +1,190 @@
+//! How many processes a run starts. The defaults follow the machine; the settings that the user
+//! saves apply only to the machine where they were saved.
+
+use anyhow::Result;
+
+use crate::db::StateDb;
 use crate::types::{EnvInfo, ParallelConfig, RunMode};
 
-/// Compute safe, environment-aware default parallelism and execution settings.
-///
-/// Key invariants:
-/// - Respects container cgroup CPU quotas (`effective_cpu_quota`) when present.
-/// - Caps simulation workers at ~2 GiB of RAM per worker and within `[1, 32]`.
-/// - Serializes `analyzer` (`analyzer_jobs = 1`) unless `SYMBOLICA_LICENSE` is
-///   set, because unlicensed Symbolica aborts on concurrent processes.
-/// - Defaults to [`RunMode::Quick`] (Kick-the-Tires) and `keep_large_traces = false`
-///   to avoid retaining ~24 GiB of temporary `parallel-hw` trace binaries.
+const MACHINE_KEY: &str = "parallel_config_machine";
+const MAX_SIM_JOBS: usize = 32;
+const MAX_ANALYZER_JOBS: usize = 8;
+/// Memory that the defaults plan for each simulation.
+const MB_PER_SIMULATION: u64 = 2048;
+const TRACE_THREADS: [usize; 3] = [2, 4, 8];
+
+/// Hardware threads that this process can use.
+fn usable_threads(env: &EnvInfo) -> usize {
+    env.effective_cpu_quota.unwrap_or(env.logical_cores).max(1)
+}
+
+/// Cores that this process can use. The threads of a `parallel-hw` program need one core each.
+fn usable_cores(env: &EnvInfo) -> usize {
+    env.physical_cores.min(usable_threads(env)).max(1)
+}
+
 pub fn default_parallel_config(env: &EnvInfo) -> ParallelConfig {
-    let effective_cores = env
-        .effective_cpu_quota
-        .unwrap_or(env.logical_cores)
-        .max(1);
-
-    // 2 GiB per simulator / compiler worker heuristic.
-    let ram_cap = usize::try_from((env.total_ram_mb / 2048).max(1)).unwrap_or(usize::MAX);
-    let sim_jobs = effective_cores.min(ram_cap).clamp(1, 32);
-
-    // CRITICAL: unlicensed Symbolica aborts on concurrent analyzer processes.
-    let analyzer_jobs = if env.symbolica_licensed {
-        env.physical_cores.min(effective_cores).clamp(1, 8)
-    } else {
-        1
-    };
-
-    let rayon_threads = effective_cores.clamp(1, 16);
-
-    let max_hw_threads = env.physical_cores.max(2);
-    let parallel_hw_threads: Vec<usize> = [2_usize, 4, 8]
-        .into_iter()
-        .filter(|&t| t <= max_hw_threads)
-        .collect();
-
+    let by_memory = usize::try_from(env.total_ram_mb / MB_PER_SIMULATION).unwrap_or(usize::MAX);
+    let sim_jobs = usable_threads(env).min(by_memory).clamp(1, MAX_SIM_JOBS);
+    // Without a license, Symbolica stops a second process on the same machine.
+    let analyzer_jobs =
+        if env.symbolica_licensed { usable_cores(env).min(MAX_ANALYZER_JOBS) } else { 1 };
+    let cores = usable_cores(env).max(TRACE_THREADS[0]);
     ParallelConfig {
         sim_jobs,
         analyzer_jobs,
-        rayon_threads,
-        parallel_hw_threads,
+        rayon_threads: sim_jobs,
+        parallel_hw_threads: TRACE_THREADS.into_iter().filter(|&t| t <= cores).collect(),
         run_mode: RunMode::Quick,
         keep_large_traces: false,
     }
 }
 
-/// Clamp invalid fields in `cfg` and return clear, non-fatal warnings for risky
-/// or oversubscribed settings relative to the detected `env`.
+/// Correct the values that this machine cannot use, and return one message for each correction or
+/// limit that changes what a run does.
 pub fn validate_and_clamp(cfg: &mut ParallelConfig, env: &EnvInfo) -> Vec<String> {
-    let mut warnings = Vec::new();
+    let mut messages = Vec::new();
 
-    if cfg.sim_jobs == 0 {
-        cfg.sim_jobs = 1;
-        warnings.push("sim_jobs was 0; clamped to 1.".to_string());
+    let threads = usable_threads(env);
+    let sim_jobs = cfg.sim_jobs.clamp(1, threads);
+    if sim_jobs != cfg.sim_jobs {
+        messages.push(format!(
+            "The number of simulations at the same time can be 1 to {threads} on this machine, not {}. The run uses {sim_jobs}.",
+            cfg.sim_jobs
+        ));
+        cfg.sim_jobs = sim_jobs;
     }
+    // One limit for all simulators.
+    cfg.rayon_threads = sim_jobs;
 
-    if cfg.analyzer_jobs == 0 {
-        cfg.analyzer_jobs = 1;
-        warnings.push("analyzer_jobs was 0; clamped to 1.".to_string());
-    }
-
-    if cfg.rayon_threads == 0 {
-        cfg.rayon_threads = 1;
-        warnings.push("rayon_threads was 0; clamped to 1.".to_string());
-    }
-
-    let original_len = cfg.parallel_hw_threads.len();
-    cfg.parallel_hw_threads.retain(|&t| t > 0);
-    let dropped_zero = cfg.parallel_hw_threads.len() < original_len;
-    cfg.parallel_hw_threads.sort_unstable();
-    cfg.parallel_hw_threads.dedup();
-    if cfg.parallel_hw_threads.is_empty() {
-        cfg.parallel_hw_threads = vec![2];
-        warnings.push("parallel_hw_threads was empty; defaulted to [2].".to_string());
-    } else if dropped_zero {
-        warnings.push("Removed invalid 0-thread entry from parallel_hw_threads.".to_string());
-    }
-
-    if !env.symbolica_licensed && cfg.analyzer_jobs > 1 {
-        warnings.push(format!(
-            "analyzer_jobs is {} without SYMBOLICA_LICENSE: unlicensed Symbolica aborts on concurrent analyzer processes (set analyzer_jobs=1 or export SYMBOLICA_LICENSE).",
+    if cfg.analyzer_jobs > 1 && !env.symbolica_licensed {
+        messages.push(format!(
+            "{} derivations at the same time need a Symbolica license (SYMBOLICA_LICENSE). The run uses 1.",
             cfg.analyzer_jobs
         ));
+        cfg.analyzer_jobs = 1;
+    }
+    let analyzer_jobs = cfg.analyzer_jobs.clamp(1, threads);
+    if analyzer_jobs != cfg.analyzer_jobs {
+        messages.push(format!(
+            "The number of derivations at the same time can be 1 to {threads} on this machine, not {}. The run uses {analyzer_jobs}.",
+            cfg.analyzer_jobs
+        ));
+        cfg.analyzer_jobs = analyzer_jobs;
     }
 
-    if env.logical_cores > 0 && cfg.sim_jobs > env.logical_cores {
-        warnings.push(format!(
-            "sim_jobs ({}) exceeds logical core count ({}); simulation workloads may oversubscribe CPUs.",
-            cfg.sim_jobs, env.logical_cores
-        ));
-    } else if let Some(quota) = env.effective_cpu_quota
-        && quota > 0
-        && cfg.sim_jobs > quota
-    {
-        warnings.push(format!(
-            "sim_jobs ({}) exceeds container CPU quota ({}); simulation workloads may be throttled.",
-            cfg.sim_jobs, quota
+    let possible = default_parallel_config(env).parallel_hw_threads;
+    cfg.parallel_hw_threads.retain(|t| possible.contains(t));
+    if cfg.parallel_hw_threads.is_empty() {
+        cfg.parallel_hw_threads.clone_from(&possible);
+    }
+    let left_out: Vec<String> =
+        TRACE_THREADS.iter().filter(|t| !possible.contains(t)).map(usize::to_string).collect();
+    if !left_out.is_empty() {
+        messages.push(format!(
+            "parallel-hw does not run programs with {} threads, because the number of cores that it can use is {}. Their results stay empty.",
+            left_out.join(" or "),
+            usable_cores(env)
         ));
     }
+    messages
+}
 
-    if let Some(&max_t) = cfg.parallel_hw_threads.iter().max()
-        && env.physical_cores > 0
-        && max_t > env.physical_cores
-    {
-        warnings.push(format!(
-            "parallel_hw_threads includes T={} exceeding physical core count ({}); pinned threads will share SMT siblings or oversubscribe cores.",
-            max_t, env.physical_cores
-        ));
+/// The part of the machine that the settings depend on. A container has a new host name in each
+/// run, so the name is not a part of it.
+fn machine(env: &EnvInfo) -> String {
+    format!(
+        "{}, {} threads, {} GiB",
+        env.cpu_model,
+        usable_threads(env),
+        env.total_ram_mb.div_ceil(1024)
+    )
+}
+
+/// The saved settings, or the defaults when there are none or when they belong to another machine.
+/// The message is for the second case.
+pub fn load(db: &StateDb, env: &EnvInfo) -> (ParallelConfig, Option<String>) {
+    let defaults = default_parallel_config(env);
+    let saved = match db.load_parallel_config() {
+        Ok(Some(saved)) => saved,
+        Ok(None) => return (defaults, None),
+        Err(_) => {
+            let text = "The saved settings are damaged. The run uses the defaults for this machine.";
+            return (defaults, Some(text.to_string()));
+        }
+    };
+    match db.load_setting(MACHINE_KEY).ok().flatten() {
+        Some(other) if other != machine(env) => {
+            let text = format!(
+                "The saved settings are for another machine ({other}). The run uses the defaults for this machine."
+            );
+            (defaults, Some(text))
+        }
+        _ => (saved, None),
     }
+}
 
-    if cfg.keep_large_traces && env.avail_disk_gb < 30.0 {
-        warnings.push(format!(
-            "Low disk space ({:.1} GiB available at {}): keep_large_traces retains ~24+ GiB of parallel-hw trace files (recommend >= 30 GiB or set keep_large_traces=false).",
-            env.avail_disk_gb,
-            env.work_dir.display()
-        ));
-    } else if !cfg.keep_large_traces && env.avail_disk_gb < 10.0 {
-        warnings.push(format!(
-            "Low disk space ({:.1} GiB available at {}): recommend at least 10 GiB free for outputs and temporary traces.",
-            env.avail_disk_gb,
-            env.work_dir.display()
-        ));
-    }
-
-    warnings
+pub fn save(db: &StateDb, cfg: &ParallelConfig, env: &EnvInfo) -> Result<()> {
+    db.save_parallel_config(cfg)?;
+    db.save_setting(MACHINE_KEY, &machine(env))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
 
-    fn sample_env() -> EnvInfo {
-        EnvInfo {
-            hostname: "ae-host".to_string(),
-            arch: "x86_64".to_string(),
-            os_name: "Linux".to_string(),
-            cpu_model: "Test CPU".to_string(),
-            physical_cores: 16,
-            logical_cores: 32,
-            effective_cpu_quota: None,
-            total_ram_mb: 65536,
-            avail_ram_mb: 49152,
-            avail_disk_gb: 120.0,
-            in_container: false,
-            symbolica_licensed: false,
-            has_cortex_x925_pmu: false,
-            pmu_device: None,
-            perf_available: false,
-            term_name: "xterm-256color".to_string(),
-            colorterm: Some("truecolor".to_string()),
-            term_program: None,
-            tools: Vec::new(),
-            repo_root: PathBuf::from("/opt/autolala"),
-            work_dir: PathBuf::from("/opt/autolala/ae-work"),
+    fn licensed() -> EnvInfo {
+        EnvInfo { symbolica_licensed: true, ..EnvInfo::for_tests() }
+    }
+
+    #[test]
+    fn defaults_follow_the_machine() {
+        let cfg = default_parallel_config(&EnvInfo::for_tests());
+        assert_eq!((cfg.sim_jobs, cfg.analyzer_jobs), (32, 1));
+        assert_eq!(cfg.parallel_hw_threads, [2, 4, 8]);
+        assert_eq!(default_parallel_config(&licensed()).analyzer_jobs, 8);
+
+        let small = EnvInfo { effective_cpu_quota: Some(6), total_ram_mb: 8192, ..licensed() };
+        let cfg = default_parallel_config(&small);
+        assert_eq!((cfg.sim_jobs, cfg.analyzer_jobs), (4, 6));
+        assert_eq!(cfg.parallel_hw_threads, [2, 4]);
+
+        let single = EnvInfo { effective_cpu_quota: Some(1), total_ram_mb: 1024, ..licensed() };
+        let cfg = default_parallel_config(&single);
+        assert_eq!((cfg.sim_jobs, cfg.analyzer_jobs), (1, 1));
+        assert_eq!(cfg.parallel_hw_threads, [2]);
+    }
+
+    #[test]
+    fn defaults_need_no_correction() {
+        let env = EnvInfo::for_tests();
+        assert!(validate_and_clamp(&mut default_parallel_config(&env), &env).is_empty());
+    }
+
+    #[test]
+    fn impossible_values_are_corrected_with_a_message() {
+        let env = EnvInfo::for_tests();
+        for (requested, used) in [(0, 1), (1_000_000, 32)] {
+            let mut cfg = ParallelConfig { sim_jobs: requested, ..default_parallel_config(&env) };
+            assert_eq!(validate_and_clamp(&mut cfg, &env).len(), 1);
+            assert_eq!((cfg.sim_jobs, cfg.rayon_threads), (used, used));
         }
-    }
-
-    #[test]
-    fn default_config_without_symbolica_license_serializes_analyzer() {
-        let mut env = sample_env();
-        env.symbolica_licensed = false;
-
-        let cfg = default_parallel_config(&env);
+        let mut cfg = ParallelConfig { analyzer_jobs: 4, ..default_parallel_config(&env) };
+        assert!(validate_and_clamp(&mut cfg, &env)[0].contains("license"));
         assert_eq!(cfg.analyzer_jobs, 1);
-        assert_eq!(cfg.sim_jobs, 32);
-        assert_eq!(cfg.rayon_threads, 16);
-        assert_eq!(cfg.parallel_hw_threads, vec![2, 4, 8]);
-        assert_eq!(cfg.run_mode, RunMode::Quick);
-        assert!(!cfg.keep_large_traces);
     }
 
     #[test]
-    fn default_config_with_symbolica_license_enables_parallel_analyzer() {
-        let mut env = sample_env();
-        env.symbolica_licensed = true;
-        env.physical_cores = 12;
-        env.logical_cores = 24;
+    fn settings_of_another_machine_are_not_used() {
+        let db = StateDb::open_in_memory().unwrap();
+        let env = EnvInfo::for_tests();
+        let cfg = ParallelConfig { sim_jobs: 3, ..default_parallel_config(&env) };
+        save(&db, &cfg, &env).unwrap();
+        assert_eq!(load(&db, &env).0.sim_jobs, 3);
 
-        let cfg = default_parallel_config(&env);
-        assert_eq!(cfg.analyzer_jobs, 8); // clamped to 8
-        assert_eq!(cfg.sim_jobs, 24);
-        assert_eq!(cfg.rayon_threads, 16);
-        assert_eq!(cfg.parallel_hw_threads, vec![2, 4, 8]);
-    }
-
-    #[test]
-    fn default_config_respects_cgroup_quota_and_ram_cap() {
-        let mut env = sample_env();
-        env.symbolica_licensed = true;
-        env.physical_cores = 16;
-        env.logical_cores = 32;
-        env.effective_cpu_quota = Some(6);
-        env.total_ram_mb = 8192; // 8 GiB -> ram_cap = 4
-
-        let cfg = default_parallel_config(&env);
-        assert_eq!(cfg.sim_jobs, 4);
-        assert_eq!(cfg.analyzer_jobs, 6);
-        assert_eq!(cfg.rayon_threads, 6);
-    }
-
-    #[test]
-    fn default_config_filters_parallel_hw_threads_on_small_hosts() {
-        let mut env = sample_env();
-        env.physical_cores = 1;
-        env.logical_cores = 1;
-        env.total_ram_mb = 1024;
-        let cfg = default_parallel_config(&env);
-        assert_eq!(cfg.parallel_hw_threads, vec![2]);
-        assert_eq!(cfg.sim_jobs, 1);
-        assert_eq!(cfg.rayon_threads, 1);
-
-        env.physical_cores = 4;
-        let cfg4 = default_parallel_config(&env);
-        assert_eq!(cfg4.parallel_hw_threads, vec![2, 4]);
-    }
-
-    #[test]
-    fn validate_and_clamp_fixes_zeros_and_sorts_dedups_threads() {
-        let env = sample_env();
-        let mut cfg = ParallelConfig {
-            sim_jobs: 0,
-            analyzer_jobs: 0,
-            rayon_threads: 0,
-            parallel_hw_threads: vec![8, 0, 4, 4, 2],
-            run_mode: RunMode::Quick,
-            keep_large_traces: false,
-        };
-
-        let warnings = validate_and_clamp(&mut cfg, &env);
-        assert_eq!(cfg.sim_jobs, 1);
-        assert_eq!(cfg.analyzer_jobs, 1);
-        assert_eq!(cfg.rayon_threads, 1);
-        assert_eq!(cfg.parallel_hw_threads, vec![2, 4, 8]);
-        assert!(warnings.iter().any(|w| w.contains("sim_jobs")));
-        assert!(warnings.iter().any(|w| w.contains("analyzer_jobs")));
-        assert!(warnings.iter().any(|w| w.contains("rayon_threads")));
-        assert!(warnings.iter().any(|w| w.contains("0-thread")));
-    }
-
-    #[test]
-    fn validate_and_clamp_empty_hw_threads_defaults_to_two() {
-        let env = sample_env();
-        let mut cfg = default_parallel_config(&env);
-        cfg.parallel_hw_threads.clear();
-
-        let warnings = validate_and_clamp(&mut cfg, &env);
-        assert_eq!(cfg.parallel_hw_threads, vec![2]);
-        assert!(warnings.iter().any(|w| w.contains("empty")));
-    }
-
-    #[test]
-    fn validate_and_clamp_warns_on_risky_settings() {
-        let mut env = sample_env();
-        env.symbolica_licensed = false;
-        env.physical_cores = 4;
-        env.logical_cores = 8;
-        env.avail_disk_gb = 20.0;
-
-        let mut cfg = ParallelConfig {
-            sim_jobs: 16,
-            analyzer_jobs: 4,
-            rayon_threads: 8,
-            parallel_hw_threads: vec![2, 4, 8],
-            run_mode: RunMode::Full,
-            keep_large_traces: true,
-        };
-
-        let warnings = validate_and_clamp(&mut cfg, &env);
-        assert!(warnings.iter().any(|w| w.contains("SYMBOLICA_LICENSE")));
-        assert!(warnings.iter().any(|w| w.contains("logical core count")));
-        assert!(warnings.iter().any(|w| w.contains("physical core count")));
-        assert!(warnings.iter().any(|w| w.contains("keep_large_traces")));
-    }
-
-    #[test]
-    fn validate_and_clamp_warns_on_low_disk_without_keep_traces() {
-        let mut env = sample_env();
-        env.avail_disk_gb = 6.5;
-        let mut cfg = default_parallel_config(&env);
-        cfg.keep_large_traces = false;
-
-        let warnings = validate_and_clamp(&mut cfg, &env);
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("10 GiB"));
-    }
-
-    #[test]
-    fn validate_and_clamp_clean_defaults_have_no_warnings() {
-        let env = sample_env();
-        let mut cfg = default_parallel_config(&env);
-        let warnings = validate_and_clamp(&mut cfg, &env);
-        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        let other = EnvInfo { logical_cores: 8, ..env };
+        let (cfg, message) = load(&db, &other);
+        assert_eq!(cfg.sim_jobs, 8);
+        assert!(message.is_some());
     }
 }

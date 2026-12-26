@@ -7,8 +7,10 @@ naming the shape of each array the simulators declare; `check-dims.py`
 verifies that attribute against the memref types and the runner's `ARRAY_<k>`
 numbering (first-access order), and `--fix` rewrites it.
 
+Run this command in the top directory of the repository:
+
 ```
-python3 kernels/check-dims.py kernels/einsum/*.mlir kernels/polybench/*.mlir
+python3 new-data/kernels/check-dims.py new-data/kernels/einsum/*.mlir analyzer/misc/polybench/const/const_*.mlir
 ```
 
 ## einsum/ — 11 tensor-contraction kernels (hand-ported)
@@ -35,7 +37,7 @@ Cachegrind at four fully associative sizes; reference counts differ by the
 four stack references of the C call/return and miss counts by the two lines
 those touch (`validation/einsum-ports.csv`).
 
-The 6 kernels the paper omits for having only cache-block reuse
+The 5 kernels the paper omits for having only cache-block reuse
 (`hadamard_product_2d/4d`, `matrix_diagonal`, `matrix_trace`,
 `marginalization_pattern`) are not ported.
 
@@ -54,6 +56,13 @@ paper's set-associativity section (`fdtd-apml` excluded as there). Their
   the simulators use, is the one that has to be right. An access past the
   declaration is caught at run time: the Cachegrind build faults and the
   trace generator traps with the array name and offset.
+
+## PolyBench — 10 additional constant-size kernels
+
+`const_2mm`, `const_adi`, `const_deriche`, `const_durbin`, `const_fdtd-2d`,
+`const_heat-3d`, `const_jacobi-1d`, `const_jacobi-2d`, `const_ludcmp` and
+`const_nussinov` in the same directory. They are the kernels of the author
+response. The tables and figures of the paper do not contain them.
 
 ## Layout: rows padded to whole lines
 

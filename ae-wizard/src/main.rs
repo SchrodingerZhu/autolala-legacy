@@ -1,153 +1,189 @@
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
+use std::io::{self, IsTerminal};
 use std::path::Path;
+use std::process::ExitCode;
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
-use ae_wizard::cli::{self, Cli, Command};
+use ae_wizard::cli::{self, Cli, Command, STATE_FILE, Selection};
 use ae_wizard::config;
-use ae_wizard::db::StateDb;
+use ae_wizard::db::{RunLock, StateDb};
 use ae_wizard::env;
+use ae_wizard::headless;
+use ae_wizard::license;
+use ae_wizard::session;
+use ae_wizard::types::{DatasetId, EnvInfo, ParallelConfig};
 use ae_wizard::ui;
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
-    let is_tui = cli.is_tui();
-    let graphics_mode = cli.effective_graphics_mode();
-    let ascii = graphics_mode == ae_wizard::types::GraphicsMode::Ascii
-        || (!is_tui
-            && ae_wizard::graphics::GraphicsEngine::detect(graphics_mode, false)
-                .capabilities()
-                .active_mode
-                == ae_wizard::types::GraphicsMode::Ascii);
-
-    let mut env_info = env::detect_environment(cli.repo_root.clone(), cli.work_dir.clone());
-    fs::create_dir_all(&env_info.work_dir).with_context(|| {
-        format!(
-            "failed to create AE working directory `{}`",
-            env_info.work_dir.display()
-        )
-    })?;
-
-    init_logging(is_tui, &env_info.work_dir)?;
-
-    let db_path = env_info.work_dir.join("state.sqlite");
-    let db = StateDb::open(&db_path)
-        .with_context(|| format!("failed to open SQLite checkpoint DB at `{}`", db_path.display()))?;
-
-    if !env_info.symbolica_licensed
-        && db
-            .load_setting("symbolica_license")
-            .ok()
-            .flatten()
-            .is_some_and(|v| !v.trim().is_empty())
-    {
-        env_info.symbolica_licensed = true;
-    }
-
-    if let Err(err) = db.recover_interrupted_items() {
-        tracing::warn!("failed to recover interrupted checkpoint items: {err:#}");
-    }
-
-    let mut parallel_cfg = match db.load_parallel_config() {
-        Ok(Some(saved)) => saved,
-        Ok(None) => config::default_parallel_config(&env_info),
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(code) => code,
         Err(err) => {
-            tracing::warn!("failed to load saved parallel config, using detected defaults: {err:#}");
-            config::default_parallel_config(&env_info)
+            for (i, line) in format!("{err:#}").lines().enumerate() {
+                cli::print_error(&cli::wrap(line, if i == 0 { "Error: " } else { "  " }, "  "));
+            }
+            ExitCode::FAILURE
         }
-    };
-
-    if let Some(mode) = cli.mode {
-        parallel_cfg.run_mode = mode;
-    }
-    if let Some(jobs) = cli.jobs {
-        parallel_cfg.sim_jobs = jobs;
-    }
-    if let Some(analyzer_jobs) = cli.analyzer_jobs {
-        parallel_cfg.analyzer_jobs = analyzer_jobs;
-    }
-
-    let warnings = config::validate_and_clamp(&mut parallel_cfg, &env_info);
-    if !is_tui {
-        for warning in &warnings {
-            eprintln!("[config warning] {warning}");
-        }
-    } else {
-        for warning in &warnings {
-            tracing::warn!("config warning: {warning}");
-        }
-    }
-
-    match cli.command {
-        None | Some(Command::Tui) => {
-            ui::run_tui(env_info, parallel_cfg, db, db_path, graphics_mode, warnings)
-        }
-        Some(Command::Run { dataset, reset }) => {
-            cli::run_dataset_cli(dataset, reset, &env_info, &parallel_cfg, &db_path, &db, ascii)
-        }
-        Some(Command::Status) => cli::run_status(&env_info, &parallel_cfg, &db, ascii),
-        Some(Command::Env) => cli::run_env(&env_info, &parallel_cfg, graphics_mode),
-        Some(Command::Compare { dataset }) => {
-            cli::run_compare(dataset, &env_info, &parallel_cfg, &db, ascii)
-        }
-        Some(Command::Demo {
-            kernel,
-            no_infinite_repeat,
-            assoc,
-            block_size,
-        }) => cli::run_demo(&env_info, &kernel, no_infinite_repeat, assoc, block_size),
-        Some(Command::Reset { target }) => cli::run_reset(&target, &parallel_cfg, &db),
-        Some(Command::License {
-            request_hobbyist,
-            request_trial,
-            resend,
-            name,
-            email,
-            company,
-            set,
-            clear,
-        }) => cli::run_license(
-            cli::LicenseCliArgs {
-                request_hobbyist,
-                request_trial,
-                resend,
-                name,
-                email,
-                company,
-                set,
-                clear,
-            },
-            &mut env_info,
-            &mut parallel_cfg,
-            &db,
-        ),
     }
 }
 
-/// Initialize tracing cleanly without ever polluting stdout/stderr in TUI mode.
-fn init_logging(is_tui: bool, work_dir: &Path) -> Result<()> {
-    if is_tui {
-        let log_path = work_dir.join("ae-wizard.log");
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .with_context(|| format!("failed to open TUI log file `{}`", log_path.display()))?;
-        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_ansi(false)
-            .with_writer(Mutex::new(file))
-            .try_init();
-    } else {
-        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_writer(std::io::stderr)
-            .try_init();
+fn run(mut cli: Cli) -> Result<ExitCode> {
+    let command = cli.command.take().unwrap_or(Command::Tui);
+    if let Command::CheckLicense = command {
+        return Ok(license::check_in_this_process());
     }
+    let mut env_info = env::detect_environment(cli.repo_root.clone(), cli.work_dir.clone());
+    let mut messages: Vec<String> =
+        env::work_dir_note(&env_info, cli.work_dir.as_deref()).into_iter().collect();
+    if let Command::Env = command {
+        return show_environment(&cli, env_info, messages);
+    }
+    env::check_repository(&env_info.repo_root)?;
+
+    // These commands only read the work directory.
+    match command {
+        Command::Status => {
+            show_messages(&messages);
+            let db = cli::open_existing_state(&env_info.work_dir)?;
+            let (cfg, _) = settings(&cli, &env_info, &db);
+            cli::run_status(&env_info, &cfg, &db)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Report { dataset, details } => {
+            show_messages(&messages);
+            init_logging()?;
+            let datasets = match dataset {
+                Some(Selection(datasets)) => datasets,
+                None if details => DatasetId::ALL.to_vec(),
+                None => Vec::new(),
+            };
+            return headless::report(&env_info, &datasets);
+        }
+        Command::Reset { .. } if !env_info.work_dir.exists() => {
+            cli::print(cli::NOTHING_TO_DELETE)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        _ => {}
+    }
+
+    env::prepare_work_dir(&env_info)?;
+    let db = cli::open_state(&env_info.work_dir)?;
+    let db_path = env_info.work_dir.join(STATE_FILE);
+
+    match command {
+        Command::Reset { dataset: Selection(datasets), yes } => {
+            show_messages(&messages);
+            let _lock = RunLock::acquire(&env_info.work_dir)?;
+            cli::run_reset(&env_info, &db, &session::plan(cli.scope(), &datasets), yes)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::License(args) => {
+            show_messages(&messages);
+            let refused = license::activate(&mut env_info, &db);
+            let (mut cfg, _) = settings(&cli, &env_info, &db);
+            cli::run_license(args, &mut env_info, &mut cfg, &db, refused.as_deref())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Demo { kernel, no_infinite_repeat, assoc, block_size } => {
+            messages.extend(license::activate(&mut env_info, &db));
+            show_messages(&messages);
+            init_logging()?;
+            // The demo runs without a license, and Symbolica then allows one process on a machine.
+            let _lock = RunLock::acquire(&env_info.work_dir)?;
+            cli::run_demo(&env_info, &kernel, !no_infinite_repeat, assoc, block_size)
+        }
+        Command::Run { dataset: Selection(datasets), reset } => {
+            let _lock = RunLock::acquire(&env_info.work_dir)?;
+            messages.extend(license::activate(&mut env_info, &db));
+            let (cfg, corrections) = settings(&cli, &env_info, &db);
+            messages.extend(corrections);
+            show_messages(&messages);
+            init_logging()?;
+            headless::run(&env_info, &cfg, &db_path, cli.scope(), &datasets, reset)
+        }
+        Command::Tui => {
+            let _lock = RunLock::acquire(&env_info.work_dir)?;
+            messages.extend(license::activate(&mut env_info, &db));
+            let (cfg, corrections) = settings(&cli, &env_info, &db);
+            messages.extend(corrections);
+            init_file_logging(&env_info.work_dir)?;
+            let graphics = cli.effective_graphics_mode();
+            let scope = cli.mode.map(|_| cli.scope());
+            ui::run_tui(env_info, cfg, db, db_path, graphics, messages, scope)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Status | Command::Report { .. } | Command::Env | Command::CheckLicense => {
+            unreachable!("handled above")
+        }
+    }
+}
+
+/// `env` must also work when the work directory or its database does not.
+fn show_environment(
+    cli: &Cli,
+    mut env_info: EnvInfo,
+    mut messages: Vec<String>,
+) -> Result<ExitCode> {
+    let (db, state) = match cli::open_existing_state(&env_info.work_dir) {
+        Ok(db) => (db, Ok(())),
+        Err(err) => (StateDb::open_in_memory()?, Err(err)),
+    };
+    messages.extend(license::activate(&mut env_info, &db));
+    let (cfg, corrections) = settings(cli, &env_info, &db);
+    messages.extend(corrections);
+    cli::run_env(&env_info, &cfg, cli.scope(), cli.effective_graphics_mode(), state, messages)
+}
+
+/// The saved or default settings with the options of this command. The messages tell the user what
+/// this machine changes.
+fn settings(cli: &Cli, env_info: &EnvInfo, db: &StateDb) -> (ParallelConfig, Vec<String>) {
+    let (mut cfg, message) = config::load(db, env_info);
+    if let Some(mode) = cli.mode {
+        cfg.run_mode = mode;
+    }
+    if let Some(jobs) = cli.jobs {
+        cfg.sim_jobs = jobs;
+    }
+    if let Some(jobs) = cli.analyzer_jobs {
+        cfg.analyzer_jobs = jobs;
+    }
+    let mut messages: Vec<String> = message.into_iter().collect();
+    messages.extend(config::validate_and_clamp(&mut cfg, env_info));
+    (cfg, messages)
+}
+
+fn show_messages(messages: &[String]) {
+    for message in messages {
+        cli::print_error(&cli::wrap(message, "Note: ", "  "));
+    }
+}
+
+fn init_logging() -> Result<()> {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(io::stderr().is_terminal())
+        .with_writer(io::stderr)
+        .try_init();
+    Ok(())
+}
+
+/// The screens own the terminal, so their messages go to a file.
+fn init_file_logging(work_dir: &Path) -> Result<()> {
+    let path = work_dir.join("ae-wizard.log");
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .with_context(|| format!("cannot open the log file {}", path.display()))?;
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .with_writer(Mutex::new(file))
+        .try_init();
     Ok(())
 }

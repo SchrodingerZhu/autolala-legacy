@@ -103,6 +103,8 @@ fn read_meta(path: &Path) -> Result<Meta> {
             ["chunk", c] => meta.chunk = c.parse()?,
             ["block", b] => meta.block_bytes = b.parse()?,
             ["ticks", t] => meta.ticks = t.parse()?,
+            // For the program that started the capture.
+            ["waited", _] => {}
             ["array", name, off, bytes] => {
                 meta.arrays.push((name.to_string(), off.parse()?, bytes.parse()?))
             }
@@ -351,6 +353,9 @@ fn main() -> Result<()> {
     );
     let ties = replay_parallel(&options.trace, &meta, &keys, &mut sampler)?;
     let total: u64 = meta.records.iter().sum();
+    if total == 0 {
+        bail!("{} contains no accesses", options.trace.display());
+    }
     tracing::info!(
         "merged {total} records from {} threads ({ties} equal-counter ties, {} ticks)",
         meta.threads,

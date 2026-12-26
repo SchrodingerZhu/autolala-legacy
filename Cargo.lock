@@ -32,9 +32,11 @@ dependencies = [
  "ratatui",
  "ratatui-image",
  "rusqlite",
+ "rustix 1.1.2",
  "serde",
  "serde_json",
  "sha2",
+ "signal-hook",
  "symbolica",
  "sysinfo",
  "tempfile",
@@ -2300,7 +2302,6 @@ dependencies = [
  "serde",
  "serde_json",
  "simd-json",
- "splines",
  "symbolica",
 ]
 
@@ -3782,12 +3783,6 @@ name = "spec_math"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "02ef091d4e8b981dbaa4cc17789d00b53d5d2c001ae689f14e6093f30c529036"
-
-[[package]]
-name = "splines"
-version = "5.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b882be9bf6b37258bfba80ed5b5eeccccd6700bfbaca202bbd53e4c13bf3daa7"
 
 [[package]]
 name = "stable_deref_trait"

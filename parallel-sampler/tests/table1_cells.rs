@@ -41,6 +41,7 @@ fn sample(source: &str, threads: u32) -> Sampler {
         seed: 1,
         binner: Binner::default(),
         track_distance: false,
+        data_filter: None,
     };
     let context = Context::new();
     let module = Module::parse(context.mlir_context(), source).expect("parses");
@@ -215,6 +216,7 @@ fn the_scheduler_assumption_is_what_produces_these_laws() {
             seed: 1,
             binner: Binner::default(),
             track_distance: false,
+            data_filter: None,
         };
         let context = Context::new();
         let module = Module::parse(context.mlir_context(), SHARED_LONG).expect("parses");

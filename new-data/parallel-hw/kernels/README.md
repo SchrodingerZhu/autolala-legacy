@@ -18,5 +18,7 @@ was 64 or ~200 (doitgen, batch_matmul, gemm, syrk) are scaled up on that loop.
 | batch_matmul | `new-data/kernels/einsum/batch_matmul.mlir`, b scaled 64 → 512 | b = 0..512 | everything (one batch per iteration) | none |
 
 The scaled copies (`*_512.mlir`, `gesummv_1024.mlir`) change only loop
-bounds, memref shapes and `simulation.dims`. The synthetic `cell_*` kernels of the earlier
-evaluation are not used.
+bounds, memref shapes and `simulation.dims`.
+
+The reported set does not contain doitgen; `../README.md` gives the reason.
+
