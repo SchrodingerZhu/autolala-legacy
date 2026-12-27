@@ -160,18 +160,6 @@ Neither wins everywhere, so `--dilation hybrid` (the default) takes each where i
 is better: the negative binomial below the bound, where discreteness still
 matters, and the Gamma above it. Pass `nbd` or `gamma` to use one throughout.
 
-### Validating one against the other
-
-```bash
-scripts/validate-parallel.py            # writes results/parallel/validation.json
-scripts/plot-parallel-validation.py     # writes the multi-panel comparison figure
-```
-
-Errors are reported in three parts — the CRI model, the reuse-interval-to-
-reuse-distance conversion, and the two combined — because a prediction can go
-wrong in either place independently, and a fourth number guards the reuse
-extraction that feeds them.
-
 ### Build note
 
 `mlir-sys` links `-lMLIR-C`. Distributions that ship a shared LLVM but only

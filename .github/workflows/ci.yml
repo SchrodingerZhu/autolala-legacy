@@ -61,18 +61,3 @@ jobs:
           LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
           LIBCLANG_PATH: /usr/lib/llvm-22/lib
         run: cargo test --release -p raffine -p analyzer
-
-  docker-cli:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - name: Build CLI image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: container/Dockerfile-cli
-          push: false
-          tags: autolala-cli:ci
-          cache-from: type=gha
-          cache-to: type=gha,mode=max

@@ -9,16 +9,14 @@ use plotters::prelude::IntoDrawingArea;
 use raffine::Context as RContext;
 use raffine::{DominanceInfo, tree::Tree};
 use std::num::NonZero;
-use std::{collections::HashMap, io::Read, path::PathBuf};
+use std::{io::Read, path::PathBuf};
 use tracing::{debug, error, info};
 mod demo_dump;
 mod isl;
 mod parallel;
 mod polygeist;
-mod salt;
 mod utils;
 
-use utils::create_table;
 struct AnalysisContext<'a> {
     rcontext: RContext,
     bcontext: BContext<'a>,
@@ -28,16 +26,6 @@ impl<'a> AnalysisContext<'a>
 where
     Self: 'a,
 {
-    fn start<F, R>(f: F) -> R
-    where
-        F: for<'x> FnOnce(AnalysisContext<'x>) -> R,
-    {
-        let rcontext = RContext::new();
-        barvinok::Context::new().scope(move |bcontext| {
-            let context = AnalysisContext { rcontext, bcontext };
-            f(context)
-        })
-    }
     fn start_with_args<S: AsRef<str>, F, R>(args: &[S], f: F) -> anyhow::Result<R>
     where
         F: for<'x> FnOnce(AnalysisContext<'x>) -> anyhow::Result<R>,
@@ -123,12 +111,6 @@ enum Method {
         /// law at every reuse length.
         #[arg(long, default_value = "hybrid")]
         dilation: String,
-    },
-    /// Use the PerfectTiling algorithm to compute the polyhedral model
-    Salt {
-        #[arg(short = 'b', long)]
-        /// block size, if not specified, it will be represented symbolically
-        block_size: Option<usize>,
     },
     /// Internal worker of the barvinok method: builds and counts the reuse
     /// windows of one disjunct of the immediate-predecessor map (files hold
@@ -774,99 +756,6 @@ fn main_entry() -> anyhow::Result<()> {
                 writeln!(writer, "{table}")?;
                 writeln!(writer, "Total: {space_count:?}")?;
                 match isl::get_distro(&raw_distro, space_count) {
-                    Ok(dist) => {
-                        let mut curve = denning::MissRatioCurve::new(&dist);
-                        // apply associativity only when it's greater than 1
-                        if options.associativity.get() > 1 {
-                            curve = curve.compute_assoc(options.associativity.get());
-                        }
-
-                        if let Some(path) = &options.miss_ratio_curve {
-                            let svgbackend = plotters::backend::SVGBackend::new(
-                                path,
-                                (
-                                    options.miss_ratio_curve_width,
-                                    options.miss_ratio_curve_height,
-                                ),
-                            );
-                            let area = svgbackend.into_drawing_area();
-                            curve.plot_miss_ratio_curve(&area)?;
-                            info!("Miss ratio curve saved to {}", path.display());
-                        }
-                    }
-                    Err(e) => {
-                        error!("Failed to get distribution: {}\n{}", e, e.backtrace());
-                    }
-                }
-            }
-            Ok(())
-        }),
-        Method::Salt { block_size } => AnalysisContext::start(|context| {
-            let context = &context;
-            let (source, from_c) = obtain_mlir_source(&options, &mut reader)?;
-            if from_c {
-                context.mcontext().set_allow_unregistered_dialects(true);
-            }
-
-            let module = Module::parse(context.mcontext(), &source)
-                .ok_or_else(|| anyhow!("Failed to parse module"))?;
-            if from_c {
-                polygeist::strip_module(&module);
-            }
-
-            debug!("Parsed module: {}", module.as_operation());
-
-            let dom = DominanceInfo::new(&module);
-
-            let tree = extract_target(&module, &options, context, &dom)?;
-
-            debug!("Extracted tree: {}", tree);
-
-            // if !is_perfectly_nested(tree) {
-            //     return Err(anyhow!("The loop nest is not perfectly nested"));
-            // }
-
-            // if !has_reuses(tree) {
-            //     return Err(anyhow!(
-            //         "The loop nest does not have non-imaginary non-block-wise reuses"
-            //     ));
-            // }
-
-            // if !no_coefficient_for_block(tree) {
-            //     return Err(anyhow!(
-            //         "The loop nest has non-one coefficient for block induction variable"
-            //     ));
-            // }
-
-            let access_cnt = salt::number_of_accesses(tree);
-
-            //  utils::walk_tree_print_converted_affine_map(tree, 0)?;
-            let mut rf = HashMap::new();
-            let mut tc = HashMap::new();
-            let ri_dist = salt::get_reuse_interval_distribution(tree, &mut rf, &mut tc, 1, context);
-            // hashmap to vector tuple
-            let ri_dist_vec = ri_dist.iter().map(|(k, v)| (k.clone(), v.clone()));
-
-            let ri_dist_vec = match block_size {
-                Some(block_size) => ri_dist_vec
-                    .map(|(x, y)| {
-                        let x = salt::subsitute_block_size(&x, *block_size);
-                        let y = salt::subsitute_block_size(&y, *block_size);
-                        (x, y)
-                    })
-                    .collect::<Vec<_>>(),
-                None => ri_dist_vec.collect::<Vec<_>>(),
-            };
-            if options.json {
-                let output =
-                    salt::create_json_output(&ri_dist_vec, access_cnt, tc.values(), start_time)?;
-                writeln!(writer, "{output}")?;
-            } else {
-                let table = create_table(&ri_dist_vec);
-                writeln!(writer, "{table}")?;
-                let total_count = salt::get_total_count(access_cnt, tc.values())?;
-                writeln!(writer, "Total: {total_count}")?;
-                match salt::get_ri_distro(&ri_dist_vec) {
                     Ok(dist) => {
                         let mut curve = denning::MissRatioCurve::new(&dist);
                         // apply associativity only when it's greater than 1

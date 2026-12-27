@@ -34,13 +34,13 @@ EINSUM_KERNELS=(
   tucker_decomposition_pattern
   weighted_model_counting_pattern
 )
-# PolyBench: the maintained constant-size suite (21 kernels). fdtd-apml is
-# present in the directory but excluded by the suite driver, as in the paper.
+# PolyBench: the constant-size suite (31 kernels).
 POLYBENCH_DIR="$REPO_DIR/analyzer/misc/polybench/const"
 POLYBENCH_KERNELS=(
-  3mm atax bicg cholesky convolution correlation covariance doitgen
-  floyd_warshall gemm gemver gesummv gramschmidt lu mvt seidel-2d symm
-  syr2k syrk trisolve trmm
+  2mm 3mm adi atax bicg cholesky convolution correlation covariance deriche
+  doitgen durbin fdtd-2d floyd_warshall gemm gemver gesummv gramschmidt
+  heat-3d jacobi-1d jacobi-2d lu ludcmp mvt nussinov seidel-2d symm syr2k
+  syrk trisolve trmm
 )
 
 # kernel_path <suite> <kernel>

@@ -21,7 +21,6 @@ let
   assetFileset = lib.fileset.difference
     (lib.fileset.unions [
       (repoRoot + "/README.md")
-      (repoRoot + "/scripts")
       (repoRoot + "/analyzer/misc")
       (repoRoot + "/new-data")
     ])
@@ -57,7 +56,6 @@ let
         || f.hasExt "log"
         || f.hasExt "pyc"
       ) (repoRoot + "/new-data"))
-      (lib.fileset.fileFilter (f: f.hasExt "pyc") (repoRoot + "/scripts"))
     ]);
 
   assetSrc = lib.fileset.toSource {
@@ -66,8 +64,8 @@ let
   };
 
   # Layout /opt/autolala with repo scripts, kernels, reference tables/figures,
-  # and symlinks in /opt/autolala/target/release/* so legacy pipeline scripts
-  # work verbatim without recompiling.
+  # and symlinks in /opt/autolala/target/release/* so that the scripts
+  # work without recompiling.
   autolalaAeAssets = pkgs.runCommand "autolala-ae-assets" { } ''
     mkdir -p "$out/opt/autolala/target/release"
     cp -a "${assetSrc}/." "$out/opt/autolala/"

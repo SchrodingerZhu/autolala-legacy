@@ -37,7 +37,6 @@ WORKDIR /src
 COPY flake.nix flake.lock Cargo.toml Cargo.lock rust-toolchain README.md /src/
 COPY .cargo /src/.cargo
 COPY nix /src/nix
-COPY scripts /src/scripts
 COPY container/entrypoint-ae.sh /src/container/entrypoint-ae.sh
 
 COPY raffine /src/raffine

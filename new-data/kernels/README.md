@@ -41,11 +41,11 @@ The 5 kernels the paper omits for having only cache-block reuse
 (`hadamard_product_2d/4d`, `matrix_diagonal`, `matrix_trace`,
 `marginalization_pattern`) are not ported.
 
-## PolyBench — 21 constant-size kernels (used in place)
+## PolyBench — 31 constant-size kernels (used in place)
 
-`analyzer/misc/polybench/const/const_*.mlir`, untouched: the suite of the
-paper's set-associativity section (`fdtd-apml` excluded as there). Their
-`simulation.dims` attributes pass `check-dims.py`, whose rules are:
+`analyzer/misc/polybench/const/const_*.mlir`, untouched. The list is in
+`scripts/00-env.sh`. Their `simulation.dims` attributes pass `check-dims.py`,
+whose rules are:
 
 * entries are numbered in first-access order (the runner's `ARRAY_<k>` ids);
 * a static memref shape must be *covered* by the attribute, not equal to it.
@@ -56,13 +56,6 @@ paper's set-associativity section (`fdtd-apml` excluded as there). Their
   the simulators use, is the one that has to be right. An access past the
   declaration is caught at run time: the Cachegrind build faults and the
   trace generator traps with the array name and offset.
-
-## PolyBench — 10 additional constant-size kernels
-
-`const_2mm`, `const_adi`, `const_deriche`, `const_durbin`, `const_fdtd-2d`,
-`const_heat-3d`, `const_jacobi-1d`, `const_jacobi-2d`, `const_ludcmp` and
-`const_nussinov` in the same directory. They are the kernels of the author
-response. The tables and figures of the paper do not contain them.
 
 ## Layout: rows padded to whole lines
 
