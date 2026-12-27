@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,8 +18,8 @@ use crate::cancel::{
 };
 
 use crate::datasets::catalog::{
-    ADDITIONAL_SUITE, ASSOC_CONV_MAX_POINTS, BLOCK_BYTES, ELEMENTS_PER_BLOCK, LL_ASSOC, LL_BYTES,
-    MAX_CACHE_BYTES, ROW_ALIGN, additional_kernels_for, assocs_for, cachegrind_sizes,
+    ASSOC_CONV_MAX_POINTS, BLOCK_BYTES, COMMANDS_FILE, ELEMENTS_PER_BLOCK,
+    LL_ASSOC, LL_BYTES, MAX_CACHE_BYTES, ROW_ALIGN, assocs_for, cachegrind_sizes,
     cost_gemm_sizes, cost_jacobi_sizes, cost_mrc_repeats, dataset_work_dir, default_plots_for,
     dinero_sizes, kernel_mlir_path, kernels_for, parallel_kernel_mlir_path, parallel_kernels_for,
     parallel_threads_for, set_counts_for, stage_workers, stages_for,
@@ -165,7 +166,7 @@ impl<'a> RunContext<'a> {
     fn apply_symbolica_env(&self, cmd: &mut Command) {
         cmd.env("SYMBOLICA_HIDE_BANNER", "1");
         if let Some(key) = &self.symbolica_license {
-            cmd.env("SYMBOLICA_LICENSE", key);
+            cmd.env(license::KEY_VARIABLE, key);
         }
     }
 
@@ -239,7 +240,21 @@ impl<'a> RunContext<'a> {
     fn run_checked(&self, cmd: &mut Command, label: &str) -> Result<String> {
         // The home directory can be read-only, and its Matplotlib settings change the figures.
         cmd.env("MPLCONFIGDIR", self.env.work_dir.join("matplotlib"));
+        self.record_command(label, &command_line(cmd));
         self.cancel.run_checked(cmd, label)
+    }
+
+    /// Add a command to the list that the report shows, so that a reader can run it again.
+    fn record_command(&self, label: &str, line: &str) {
+        let path = self.work_dir.join(COMMANDS_FILE);
+        let written = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(format!("# {label}\n{line}\n\n").as_bytes()));
+        if let Err(err) = written {
+            tracing::warn!("failed to write {}: {err}", path.display());
+        }
     }
 
     /// Read or change the checkpoints. A run that cannot save its progress must stop.
@@ -452,6 +467,65 @@ impl<'a> RunContext<'a> {
         cmd.arg(self.env.repo_root.join("new-data").join(script))
             .envs(variables.iter().copied());
         self.run_checked(&mut cmd, script).map(|_| ())
+    }
+
+    /// Pipe a trace generator binary directly into `dineroIV` and parse `(fetches, misses)`.
+    fn run_dinero_pipe(
+        &self,
+        exe: &Path,
+        dinero: &Path,
+        dsize: u64,
+        assoc: usize,
+        numsets_env: Option<usize>,
+    ) -> Result<(u64, u64, f64)> {
+        let t0 = Instant::now();
+        let mut gen_cmd = Command::new(exe);
+        let mut d4_cmd = Command::new(dinero);
+        d4_cmd.args([
+            "-l1-dsize",
+            &dsize.to_string(),
+            "-l1-dbsize",
+            &BLOCK_BYTES.to_string(),
+            "-l1-dassoc",
+            &assoc.to_string(),
+            "-l1-drepl",
+            "l",
+            "-l1-dfetch",
+            "d",
+            "-l1-dwalloc",
+            "a",
+            "-l1-dwback",
+            "a",
+            "-informat",
+            "b",
+        ]);
+        if let Some(sets) = numsets_env {
+            d4_cmd.env("D4_NUMSETS", sets.to_string());
+        }
+
+        let label = format!("dineroIV for {}", trace_label(exe));
+        self.record_command(&label, &format!("{} | {}", command_line(&gen_cmd), command_line(&d4_cmd)));
+        let (gen_out, d4_out) = self.cancel.run_piped(&mut gen_cmd, &mut d4_cmd, &label)?;
+        let wall = t0.elapsed().as_secs_f64();
+
+        // Check the simulator first: when it stops early, the generator fails too.
+        check_success(&d4_out, &label)?;
+        check_success(&gen_out, &trace_label(exe))?;
+
+        let stdout = String::from_utf8_lossy(&d4_out.stdout);
+        let counter = |name: &str| {
+            stdout
+                .lines()
+                .find(|line| line.starts_with(name))
+                .and_then(|line| line.split_whitespace().nth(2)?.parse::<u64>().ok())
+                .ok_or_else(|| anyhow!("dineroIV printed no `{}` for {}", name.trim(), exe.display()))
+        };
+        let fetches = counter(" Demand Fetches")?;
+        let misses = counter(" Demand Misses")?;
+        if fetches == 0 {
+            bail!("dineroIV reported 0 demand fetches for {}", exe.display());
+        }
+        Ok((fetches, misses, wall))
     }
 
     /// The first figure of the dataset, after a check that all of them exist.
@@ -811,65 +885,23 @@ fn load_model(path: &Path) -> Result<MrcModel> {
     MrcModel::load(path).ok_or_else(|| anyhow!("{} has no miss-ratio curve", path.display()))
 }
 
-/// Pipe a trace generator binary directly into `dineroIV` and parse `(fetches, misses)`.
-fn run_dinero_pipe(
-    exe: &Path,
-    dinero: &Path,
-    dsize: u64,
-    assoc: usize,
-    numsets_env: Option<usize>,
-    cancel: &CancelHandle,
-) -> Result<(u64, u64, f64)> {
-    let t0 = Instant::now();
-    let mut gen_cmd = Command::new(exe);
-    let mut d4_cmd = Command::new(dinero);
-    d4_cmd.args([
-        "-l1-dsize",
-        &dsize.to_string(),
-        "-l1-dbsize",
-        &BLOCK_BYTES.to_string(),
-        "-l1-dassoc",
-        &assoc.to_string(),
-        "-l1-drepl",
-        "l",
-        "-l1-dfetch",
-        "d",
-        "-l1-dwalloc",
-        "a",
-        "-l1-dwback",
-        "a",
-        "-informat",
-        "b",
-    ]);
-    if let Some(sets) = numsets_env {
-        d4_cmd.env("D4_NUMSETS", sets.to_string());
-    }
-
-    let (gen_out, d4_out) = cancel.run_piped(
-        &mut gen_cmd,
-        &mut d4_cmd,
-        &format!("dineroIV for {}", trace_label(exe)),
-    )?;
-    let wall = t0.elapsed().as_secs_f64();
-
-    // Check the simulator first: when it stops early, the generator fails too.
-    check_success(&d4_out, &format!("dineroIV for {}", trace_label(exe)))?;
-    check_success(&gen_out, &trace_label(exe))?;
-
-    let stdout = String::from_utf8_lossy(&d4_out.stdout);
-    let counter = |name: &str| {
-        stdout
-            .lines()
-            .find(|line| line.starts_with(name))
-            .and_then(|line| line.split_whitespace().nth(2)?.parse::<u64>().ok())
-            .ok_or_else(|| anyhow!("dineroIV printed no `{}` for {}", name.trim(), exe.display()))
+/// `cmd` as text for a shell. The license key is a secret and is left out.
+fn command_line(cmd: &Command) -> String {
+    let quote = |text: &OsStr| {
+        let text = text.to_string_lossy();
+        let plain = |c: char| c.is_ascii_alphanumeric() || "_-./=:,+@%".contains(c);
+        if !text.is_empty() && text.chars().all(plain) {
+            text.into_owned()
+        } else {
+            format!("'{}'", text.replace('\'', r"'\''"))
+        }
     };
-    let fetches = counter(" Demand Fetches")?;
-    let misses = counter(" Demand Misses")?;
-    if fetches == 0 {
-        bail!("dineroIV reported 0 demand fetches for {}", exe.display());
-    }
-    Ok((fetches, misses, wall))
+    let variables = cmd
+        .get_envs()
+        .filter(|(name, _)| *name != license::KEY_VARIABLE)
+        .filter_map(|(name, value)| Some(format!("{}={}", name.to_string_lossy(), quote(value?))));
+    let words = std::iter::once(cmd.get_program()).chain(cmd.get_args()).map(quote);
+    variables.chain(words).collect::<Vec<_>>().join(" ")
 }
 
 fn atomic_write_string(path: &Path, content: &str) -> Result<()> {
@@ -1032,7 +1064,7 @@ fn run_fa_accuracy(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String> 
                     }
                     let assoc = (size / BLOCK_BYTES) as usize;
                     let (fetches, misses, wall) =
-                        run_dinero_pipe(&exe, &dinero, size, assoc, None, &ctx.cancel)?;
+                        ctx.run_dinero_pipe(&exe, &dinero, size, assoc, None)?;
                     Ok(format!("{suite},{kernel},{size},{misses},{fetches},{wall:.3}\n"))
                 })?;
                 let content: String = rows.into_iter().rev().collect();
@@ -1058,11 +1090,9 @@ fn run_fa_accuracy(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String> 
     })?;
 
     // Assemble the suite files also when every item came from a checkpoint.
-    for suite in ["einsum", "polybench", ADDITIONAL_SUITE] {
+    for suite in ["einsum", "polybench"] {
         assemble(&cg_dir.join("items"), &cg_dir, suite)?;
-        if suite != ADDITIONAL_SUITE {
-            assemble(&d4_dir.join("build"), &d4_dir, suite)?;
-        }
+        assemble(&d4_dir.join("build"), &d4_dir, suite)?;
     }
     ctx.assemble_fa_timing()?;
 
@@ -1128,16 +1158,10 @@ fn assemble_suite_csv(
     header: &str,
     mode: RunMode,
 ) -> Result<()> {
-    let kernels: Vec<String> = if suite == ADDITIONAL_SUITE {
-        additional_kernels_for(mode).iter().map(ToString::to_string).collect()
-    } else {
-        kernels_for(DatasetId::FaAccuracy, mode)
-            .into_iter()
-            .filter(|(s, _)| s == suite)
-            .map(|(_, kernel)| kernel)
-            .collect()
-    };
-    let parts = kernels.iter().map(|kernel| items_dir.join(format!("{suite}-{kernel}.csv")));
+    let parts = kernels_for(DatasetId::FaAccuracy, mode)
+        .into_iter()
+        .filter(|(s, _)| s == suite)
+        .map(|(_, kernel)| items_dir.join(format!("{suite}-{kernel}.csv")));
     join_rows(dest, header, parts)
 }
 
@@ -1230,7 +1254,7 @@ fn run_associativity(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String
                 let size = (assoc * sets) as u64 * BLOCK_BYTES;
                 let pow2 = size.next_power_of_two();
                 let (fetches, misses, wall) =
-                    run_dinero_pipe(&exe, &dinero, pow2, assoc, Some(sets), &ctx.cancel)?;
+                    ctx.run_dinero_pipe(&exe, &dinero, pow2, assoc, Some(sets))?;
                 rows.insert(
                     sets,
                     format!("{suite},{kernel},{assoc},{sets},{size},{misses},{fetches},{wall:.3}\n"),
@@ -1501,20 +1525,21 @@ fn run_cost(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String> {
 
             let t0 = Instant::now();
             let mut tr_cmd = Command::new(&trace_exe);
+            let label = format!("cost trace {item_key}");
+            ctx.record_command(&label, &format!("{} > /dev/null", command_line(&tr_cmd)));
             // The largest trace is about 34 GB, so it must not be collected in memory.
             let tr_out = ctx
                 .cancel
-                .run_discarding_stdout(&mut tr_cmd, &format!("cost trace {item_key}"))?;
+                .run_discarding_stdout(&mut tr_cmd, &label)?;
             check_success(&tr_out, &trace_label(&trace_exe))?;
             let tr_secs = t0.elapsed().as_secs_f64();
 
-            let (_, _, d4_secs) = run_dinero_pipe(
+            let (_, _, d4_secs) = ctx.run_dinero_pipe(
                 &trace_exe,
                 &dinero,
                 SCALE_CACHE,
                 (SCALE_CACHE / BLOCK_BYTES) as usize,
                 None,
-                &ctx.cancel,
             )?;
 
             let item_csv = items_dir.join(format!("scale-{kernel}-{n}.csv"));
@@ -1594,37 +1619,7 @@ fn run_cost(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String> {
     )?;
     assemble_symbolic()?;
 
-    // Stage 5: derivation time of the additional PolyBench kernels on all threads
-    let additional_spec = find_stage(specs, "additional_derivation")?;
-    let assemble_additional = || {
-        assemble_item_rows(
-            &additional_spec.items,
-            &items_dir,
-            "additional",
-            "kernel,seconds",
-            &results_dir.join("additional-derivation.csv"),
-        )
-    };
-    ctx.run_stage(
-        additional_spec,
-        1,
-        |kernel| {
-            let seconds = ctx.derive(
-                &kernel_mlir_path(&ctx.env.repo_root, ADDITIONAL_SUITE, kernel),
-                &build_dir.join(format!("additional-{kernel}.json")),
-                DerivationPath::Parallel,
-                &[],
-                &format!("parallel derivation {kernel}"),
-            )?;
-            let item_csv = items_dir.join(format!("additional-{kernel}.csv"));
-            atomic_write_string(&item_csv, &format!("{kernel},{seconds:.3}\n"))?;
-            Ok(ItemOutput::ok(Some(item_csv)))
-        },
-        |_item| update_live(assemble_additional()),
-    )?;
-    assemble_additional()?;
-
-    // Stage 6: summarize & plot
+    // Stage 5: summarize & plot
     ctx.run_stage(
         find_stage(specs, SUMMARY_STAGE)?,
         1,
@@ -1962,7 +1957,8 @@ fn run_parallel_hw(ctx: &RunContext<'_>, specs: &[StageSpec]) -> Result<String> 
 
     // Stage 3: tables and figures of the configurations above
     let table = ctx.work_dir.join("tables").join("by-kernel-threads.csv");
-    if !table_covers(&table, &measure.items) {
+    let curves = ctx.work_dir.join("tables").join("curves.csv");
+    if !table_covers(&table, &measure.items) || !curves.is_file() {
         ctx.checkpoints(|db| db.reset_stage(ctx.dataset, ctx.mode, SUMMARY_STAGE))?;
     }
     let kernels: Vec<&str> = parallel_kernels_for(ctx.mode).iter().map(|(k, _)| *k).collect();
@@ -2143,6 +2139,7 @@ impl L1dCounters {
             .arg(format!("{0}/l1d_cache/u,{0}/l1d_cache_refill/u", self.pmu))
             .arg("--")
             .arg(program);
+        ctx.record_command(label, &command_line(&cmd));
         let out = ctx.cancel.run_output(&mut cmd, label)?;
         let stderr = String::from_utf8_lossy(&out.stderr);
         if !out.status.success() {
@@ -2524,6 +2521,13 @@ mod tests {
     }
 
     #[test]
+    fn a_recorded_command_runs_again_and_has_no_license_key() {
+        let mut cmd = Command::new("tool");
+        cmd.env("D4_NUMSETS", "8").env(license::KEY_VARIABLE, "secret").args(["-o", "it's a file"]);
+        assert_eq!(command_line(&cmd), r"D4_NUMSETS=8 tool -o 'it'\''s a file'");
+    }
+
+    #[test]
     fn traces_of_one_configuration_are_deleted() {
         let dir = TempDir::new().unwrap();
         let traces = ["gesummv-T2.0", "gesummv-T2.1", "gesummv-T2.seq"];
@@ -2598,7 +2602,7 @@ mod tests {
                 assert!(ov.is_some());
                 if let Some(ov) = ov {
                     assert_eq!(ov.stages[0].completed_items, 1);
-                    assert_eq!(ov.stages[0].total_items, 5);
+                    assert_eq!(ov.stages[0].total_items, 4);
                 }
             }
         }

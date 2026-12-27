@@ -9,6 +9,7 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use super::app::{App, Question, Screen};
+use super::detail;
 use super::widgets::{
     ALERT, Click, Hint, Hits, Scroll, button, cut, hint, list, mode_name, panel, paragraph,
     progress_bar, result_table, status_style, step_name,
@@ -17,8 +18,12 @@ use crate::headless::approximate_duration;
 use crate::report::{Item, Report, Status};
 use crate::session::Scope;
 
-/// From this width, the text is next to the list and not below it.
+/// From this width, the overview is next to the list and not below it.
 const SIDE_BY_SIDE: u16 = 150;
+/// From this width, the figures of the selected row are next to the list and not below it.
+const FIGURES_BESIDE: u16 = 72;
+/// The list next to the figures has no titles when this leaves fewer columns for the figures.
+const MIN_FIGURE_WIDTH: u16 = 100;
 /// Smallest width of the text next to the list.
 const MIN_PANEL_WIDTH: u16 = 70;
 /// From this height, there is room for the longer texts above the list.
@@ -65,25 +70,37 @@ fn button_label(app: &App) -> &'static str {
     }
 }
 
+pub fn select(app: &mut App, row: usize) {
+    if app.home.row != row {
+        app.home.row = row;
+        app.home.scroll.reset();
+        app.detail.reset();
+        app.clear_images();
+    }
+}
+
+/// Select the first figure if all results are complete, so that the reader sees it immediately.
+pub fn show_results(app: &mut App) {
+    if app.home.row == 0 && matches!(action(app), Action::RunAgain) {
+        select(app, 1);
+    }
+}
+
 pub fn on_key(app: &mut App, code: KeyCode) {
     let last = app.report.as_ref().map_or(0, |r| r.items.len());
     let row = app.home.row;
     match code {
-        KeyCode::Up | KeyCode::Down => {
-            app.home.row =
-                if code == KeyCode::Up { row.saturating_sub(1) } else { (row + 1).min(last) };
-            app.home.scroll.reset();
-        }
-        KeyCode::Enter if row > 0 => {
-            app.detail.reset();
-            app.open(Screen::Detail);
-        }
+        KeyCode::Up => select(app, row.saturating_sub(1)),
+        KeyCode::Down => select(app, (row + 1).min(last)),
+        KeyCode::Left | KeyCode::Right if row > 0 => detail::turn(app, code),
+        KeyCode::Enter if row > 0 => app.open(Screen::Detail),
         KeyCode::Enter => match action(app) {
             Action::Start | Action::Continue => app.start(app.selected_steps()),
             Action::RunAgain => app.ask(Question::RunAgain),
             Action::Stop => app.ask(Question::Stop),
             Action::Wait => {}
         },
+        _ if row > 0 => app.detail.scroll.on_key(code),
         _ => app.home.scroll.on_key(code),
     }
 }
@@ -134,27 +151,30 @@ fn run_summary(app: &App, width: usize) -> Option<Summary> {
     Some(Summary { above, beside: format!("{}{percent}", progress_bar(ratio, room.min(60))) })
 }
 
-fn idle_summary(app: &App, width: usize, tall: bool) -> Summary {
+fn has_results(app: &App) -> bool {
+    app.report.as_ref().is_some_and(|r| r.items.iter().any(|i| i.status != Status::NotRun))
+}
+
+fn machine_text(app: &App) -> String {
+    format!("Machine: {} ({} hardware threads)", app.env.cpu_model, app.env.logical_cores)
+}
+
+fn idle_summary(app: &App, width: usize) -> Summary {
     let mut above = Vec::new();
-    let machine =
-        format!("Machine: {} ({} hardware threads)", app.env.cpu_model, app.env.logical_cores);
-    let report = app.report.as_ref().filter(|r| r.items.iter().any(|i| i.status != Status::NotRun));
-    if let Some(report) = report {
-        above.extend(paragraph(&report.headline(), width).into_iter().map(|l| l.bold()));
-        if tall && let Some(note) = report.note() {
-            above.extend(paragraph(note, width));
-        }
+    if let Some(report) = app.report.as_ref().filter(|_| has_results(app)) {
+        let text = "Select a row to compare the figure of the paper with the figure of this run.";
+        above.extend(paragraph(text, width).into_iter().map(|l| l.bold()));
+        above.extend(paragraph(&report.headline(), width));
         if let Some(html) = &app.html {
-            above.extend(paragraph(&format!("Full report: {}", html.display()), width));
+            let text = format!("Report with all figures (key b): {}", html.display());
+            above.extend(paragraph(&text, width));
         }
     } else {
         above.extend(paragraph(
-            "This program runs the experiments of the paper and compares the results with the paper.",
+            "This program runs the experiments of the paper and puts the results next to the paper.",
             width,
         ));
-    }
-    if report.is_none() || tall {
-        above.push(Line::from(cut(&machine, width)));
+        above.push(Line::from(cut(&machine_text(app), width)));
     }
     let estimate = app.selected_estimate();
     let beside = match action(app) {
@@ -180,7 +200,7 @@ pub fn draw(app: &mut App, frame: &mut Frame, area: Rect, hits: &mut Hits) -> Ve
     let width = usize::from(area.width);
     let tall = area.height >= TALL;
     let Summary { mut above, beside } =
-        run_summary(app, width).unwrap_or_else(|| idle_summary(app, width, tall));
+        run_summary(app, width).unwrap_or_else(|| idle_summary(app, width));
     let mut below = Vec::from_iter(failure_summary(app, width));
     above.insert(0, Line::from("AutoLALA artifact".bold()));
     if tall {
@@ -203,52 +223,53 @@ pub fn draw(app: &mut App, frame: &mut Frame, area: Rect, hits: &mut Hits) -> Ve
     frame.render_widget(Line::from(vec![button, "  ".into(), beside.into()]), button_area);
 
     let items = app.report.as_ref().map_or(&[][..], |r| &r.items);
-    let [list_area, panel_area] = if area.width >= SIDE_BY_SIDE {
-        let columns = items.iter().map(|i| i.title.width() + i.coverage.width()).max().unwrap_or(0);
-        let list = (ITEM_COLUMNS + columns + 3) as u16;
-        Layout::horizontal([
-            Constraint::Length(list.min(area.width - MIN_PANEL_WIDTH)),
-            Constraint::Fill(1),
-        ])
-        .spacing(2)
-        .areas(main)
+    let selected = app.home.row > 0;
+    let beside = |list: usize| {
+        Layout::horizontal([Constraint::Length(list as u16), Constraint::Fill(1)]).spacing(2).areas(main)
+    };
+    let titles = LIST_MARK + ITEM_COLUMNS + items.iter().map(|i| i.title.width()).max().unwrap_or(0);
+    let [list_area, panel_area] = if selected && area.width >= FIGURES_BESIDE {
+        let room = usize::from(area.width - MIN_FIGURE_WIDTH.min(area.width));
+        beside(if titles + 2 <= room { titles } else { LIST_MARK + ITEM_COLUMNS })
+    } else if area.width >= SIDE_BY_SIDE {
+        let coverage = items.iter().map(|i| i.title.width() + i.coverage.width()).max().unwrap_or(0);
+        beside((ITEM_COLUMNS + coverage + 3).min(usize::from(area.width - MIN_PANEL_WIDTH)))
     } else {
         let rows = (items.len().max(1) as u16).min(main.height.saturating_sub(MIN_PANEL));
         Layout::vertical([Constraint::Length(rows), Constraint::Fill(1)]).areas(main)
     };
-    let list_width = usize::from(list_area.width).saturating_sub(2);
+    let list_width = usize::from(list_area.width).saturating_sub(LIST_MARK);
     let lines: Vec<Line> = items.iter().map(|i| item_row(i, list_width)).collect();
     if lines.is_empty() {
         frame.render_widget("Reading the earlier results...", list_area);
     }
     list(frame, list_area, lines, app.home.row.checked_sub(1), 1, hits);
 
-    let panel_width = usize::from(panel_area.width);
-    let (title, lines) = match app.selected_item() {
-        Some(item) => {
-            let mut lines = item_text(item, panel_width);
-            if !item.figures.is_empty() {
-                lines.extend(paragraph("Press Enter for the figures.", panel_width));
-            }
-            (item_title(item), lines)
-        }
-        None => ("Overview".into(), overview(app, panel_width, tall)),
-    };
-    panel(frame, panel_area, title, &lines, &mut app.home.scroll);
-
     let enter = match action(app) {
-        _ if app.home.row > 0 => "Open",
+        _ if selected => "Full screen",
         Action::Start => "Start",
         _ => button_label(app),
     };
-    vec![
-        hint("Enter", enter, KeyCode::Enter),
-        hint("Up/Down", "Select", KeyCode::Down),
+    let mut hints =
+        vec![hint("Enter", enter, KeyCode::Enter), hint("Up/Down", "Select", KeyCode::Down)];
+    if selected {
+        hints.extend(detail::draw(app, frame, panel_area));
+    } else {
+        let lines = overview(app, panel_area.width.into());
+        panel(frame, panel_area, "Overview".into(), &lines, &mut app.home.scroll);
+    }
+    if app.html.is_some() {
+        hints.push(hint("b", "Browser", KeyCode::Char('b')));
+    }
+    hints.extend([
         hint("o", "Options", KeyCode::Char('o')),
         hint("d", "Example", KeyCode::Char('d')),
-    ]
+    ]);
+    hints
 }
 
+/// Width of the mark that [`list`] puts before each row.
+const LIST_MARK: usize = 2;
 /// Width of the status and the name of an item in the list.
 const ITEM_COLUMNS: usize = 28;
 
@@ -256,7 +277,7 @@ fn item_row(item: &Item, width: usize) -> Line<'static> {
     let status = Span::styled(format!("{:<11} ", item.status.label()), status_style(item.status));
     let name = format!("{:<15} ", item.name);
     let mut left = width.saturating_sub(ITEM_COLUMNS);
-    let title = cut(item.title, left);
+    let title = if left > 3 { cut(item.title, left) } else { String::new() };
     left -= title.width();
     let coverage = if left > item.coverage.width() {
         format!("{:>left$}", item.coverage.trim_end_matches('.'))
@@ -270,20 +291,28 @@ pub fn item_title(item: &Item) -> Span<'static> {
     Span::raw(format!("{}: {}", item.name, item.title))
 }
 
-/// Result, explanation and tables of an item.
-pub fn item_text(item: &Item, width: usize) -> Vec<Line<'static>> {
-    let mut lines =
-        paragraph(&format!("{}: {}", item.status.label(), item.status.meaning()), width);
-    lines[0].style = status_style(item.status);
+/// Explanation, automatic check, tables and files of an item.
+pub fn item_text(app: &App, item: &Item, width: usize) -> Vec<Line<'static>> {
+    let mut lines = paragraph(&item.explanation, width);
+    lines.push(Line::default());
+    let check = format!("{}: {}", item.status.label(), item.status.meaning());
+    let check = paragraph(&check, width).into_iter();
+    lines.extend(check.map(|l| l.style(status_style(item.status))));
     if let Some(mode) = item.mode {
         lines.extend(paragraph(&format!("Data: {}, {}", mode_name(mode), item.coverage), width));
     }
-    lines.extend(paragraph(&item.explanation, width));
     for table in &item.tables {
         lines.push(Line::default());
         lines.extend(result_table(table, width));
     }
-    lines.push(Line::default());
+    let sources = app.report.as_ref().map(|r| r.sources(item)).unwrap_or_default();
+    if !sources.is_empty() {
+        lines.push(Line::default());
+        lines.push(Line::from("Files".bold()));
+        for source in sources {
+            lines.extend(paragraph(&format!("{}: {}", source.content, source.path), width));
+        }
+    }
     lines
 }
 
@@ -294,7 +323,7 @@ fn start_of(message: &str, width: usize) -> impl Iterator<Item = Line<'static>> 
 }
 
 /// Text next to the list while the button is selected.
-fn overview(app: &App, width: usize, tall: bool) -> Vec<Line<'static>> {
+fn overview(app: &App, width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let running = app.run.is_some();
     let report = app.report.as_ref();
@@ -311,12 +340,15 @@ fn overview(app: &App, width: usize, tall: bool) -> Vec<Line<'static>> {
         let log = app.env.work_dir.join("ae-wizard.log");
         lines.extend(paragraph(&format!("Complete messages: {}", log.display()), width));
     }
-    if let Some(note) = report.and_then(Report::note).filter(|_| running || !tall) {
+    if let Some(note) = report.and_then(Report::note) {
         lines.extend(paragraph(note, width));
+    }
+    if has_results(app) {
+        lines.extend(paragraph(&machine_text(app), width));
     }
     if action(app) == Action::Start {
         lines.extend(paragraph(
-            "Nothing else is necessary. You can stop at any time and continue later. The list shows the tables and figures of the paper. Select a row to see its comparison.",
+            "Nothing else is necessary. You can stop at any time and continue later. The list shows the tables and figures of the paper. Select a row to see its figure.",
             width,
         ));
     }
@@ -346,9 +378,9 @@ fn overview(app: &App, width: usize, tall: bool) -> Vec<Line<'static>> {
 /// Meaning of each result.
 pub fn legend(width: usize) -> Vec<Line<'static>> {
     const INDENT: usize = 13;
-    let mut lines = vec![Line::from("Results".bold())];
+    let mut lines = vec![Line::from("Automatic check of the numbers".bold())];
     for status in [
-        Status::Reproduced,
+        Status::Agrees,
         Status::Differs,
         Status::OtherProcessor,
         Status::Timing,

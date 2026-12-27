@@ -1,5 +1,7 @@
 //! Parts that the screens share.
 
+use std::ops::Range;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -185,7 +187,7 @@ const FOCUS: Style = Style::new().add_modifier(Modifier::REVERSED);
 
 pub fn status_style(status: Status) -> Style {
     match status {
-        Status::Reproduced => Style::new().fg(Color::Green).bold(),
+        Status::Agrees => Style::new().fg(Color::Green).bold(),
         Status::Differs => ALERT,
         Status::Incomplete => Style::new().fg(Color::Magenta).bold(),
         Status::OtherProcessor | Status::Timing | Status::AuthorData => Style::new().bold(),
@@ -236,25 +238,41 @@ pub fn list(
     }
 }
 
-/// Position in a text that can be longer than its area.
+/// Position in a text or a list of charts that can be longer than its area.
 #[derive(Debug, Default)]
 pub struct Scroll {
     offset: usize,
     end: usize,
-    page: usize,
+    /// The largest move of one key.
+    step: usize,
 }
 
 impl Scroll {
-    pub fn by(&mut self, lines: isize) {
-        self.offset = self.offset.saturating_add_signed(lines).min(self.end);
+    /// Set the number of rows and the rows that are visible at the same time, and return the
+    /// visible rows. One key moves by at most `step` rows.
+    pub fn fit(&mut self, rows: usize, visible: usize, step: usize) -> Range<usize> {
+        self.step = step.max(1);
+        self.end = rows.saturating_sub(visible);
+        self.offset = self.offset.min(self.end);
+        self.offset..(self.offset + visible).min(rows)
+    }
+
+    /// All rows are visible at the same time.
+    pub fn is_complete(&self) -> bool {
+        self.end == 0
+    }
+
+    pub fn by(&mut self, rows: isize) {
+        let step = self.step as isize;
+        self.offset = self.offset.saturating_add_signed(rows.clamp(-step, step)).min(self.end);
     }
 
     /// Handle the keys that move by pages.
     pub fn on_key(&mut self, code: KeyCode) {
-        let page = self.page.max(2) as isize - 1;
+        let step = self.step as isize;
         match code {
-            KeyCode::PageUp => self.by(-page),
-            KeyCode::PageDown => self.by(page),
+            KeyCode::PageUp => self.by(-step),
+            KeyCode::PageDown => self.by(step),
             KeyCode::Home => self.offset = 0,
             KeyCode::End => self.offset = self.end,
             _ => {}
@@ -266,8 +284,8 @@ impl Scroll {
     }
 }
 
-/// A title line with `right` at its end, and `lines` below. The title shows the position when the
-/// text is longer than the area.
+/// A title line, and `lines` below. The title shows the position when the text is longer than the
+/// area.
 pub fn panel(
     frame: &mut Frame,
     area: Rect,
@@ -276,17 +294,29 @@ pub fn panel(
     scroll: &mut Scroll,
 ) {
     let [head, body] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
-    scroll.page = usize::from(body.height);
-    scroll.end = lines.len().saturating_sub(scroll.page);
-    scroll.offset = scroll.offset.min(scroll.end);
-    let visible = &lines[scroll.offset..(scroll.offset + scroll.page).min(lines.len())];
+    let page = usize::from(body.height);
+    let visible = scroll.fit(lines.len(), page, page.saturating_sub(1));
+    heading(frame, head, title, visible.clone(), lines.len(), "lines");
+    frame.render_widget(Paragraph::new(lines[visible].to_vec()), body);
+}
 
-    let width = usize::from(head.width);
-    let range =
-        format!("{}-{} of {}", scroll.offset + 1, scroll.offset + visible.len(), lines.len());
-    let long = format!(" lines {range} (PgUp/PgDn) ");
-    let position = match scroll.end {
-        0 => String::new(),
+/// A title line. It shows which of the `total` parts are visible when these are not all parts.
+pub fn heading(
+    frame: &mut Frame,
+    area: Rect,
+    title: Span<'static>,
+    visible: Range<usize>,
+    total: usize,
+    parts: &str,
+) {
+    let width = usize::from(area.width);
+    let range = match visible.len() {
+        1 => format!("{} of {total}", visible.end),
+        _ => format!("{}-{} of {total}", visible.start + 1, visible.end),
+    };
+    let long = format!(" {parts} {range} (PgUp/PgDn) ");
+    let position = match visible.len() {
+        n if n == total => String::new(),
         _ if title.width() + long.width() + 6 > width => format!(" {range} "),
         _ => long,
     };
@@ -301,8 +331,7 @@ pub fn panel(
         position.into(),
         "─".into(),
     ]);
-    frame.render_widget(rule, head);
-    frame.render_widget(Paragraph::new(visible.to_vec()), body);
+    frame.render_widget(rule, area);
 }
 
 /// A question with two answers in the center of the screen.

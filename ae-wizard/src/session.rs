@@ -322,7 +322,7 @@ mod tests {
         let mut estimator = Estimator::default();
         let first = estimator.estimate(&steps, &env, &cfg, &db).unwrap();
         assert!(first.first_results_seconds() < first.remaining_seconds());
-        assert_eq!(first.progress(), 0.0);
+        assert!(first.progress().abs() < 1e-9);
 
         let step = Step { mode: RunMode::Full, dataset: DatasetId::FaAccuracy };
         let expected = calibrated_seconds(step, "predict", "polybench/covariance");

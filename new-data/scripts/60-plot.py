@@ -2,7 +2,7 @@
 """Stage 6: figures from tables/curves.csv (and tables/errors.csv).
 
 figures/mrc-main.{pdf,png}        miss-ratio curves: 11 Einsum + 5 triangular PolyBench kernels (2 x 8)
-figures/mrc-appendix.{pdf,png}    miss-ratio curves: the other 16 PolyBench kernels (2 x 8)
+figures/mrc-appendix.{pdf,png}    miss-ratio curves: the other 26 PolyBench kernels (4 x 7)
 figures/polybench-heatmap.{pdf,png}  simulated/predicted miss ratio per size, tinted by error
 figures/einsum-heatmap.{pdf,png}     the same for the Einsum kernels (appendix)
 figures/error-cdf.{pdf,png}       CDF of the pointwise error per suite
@@ -77,6 +77,8 @@ def human(n):
 
 
 def load_curves():
+    """Points of each kernel and source. The points of a model stay in the order of the
+    file: the sizes increase, and at equal sizes the last ratio is the valid one."""
     data = defaultdict(lambda: defaultdict(list))  # (suite,kernel) -> source -> [(bytes, ratio)]
     for r in csv.DictReader(open(ROOT / "tables" / "curves.csv")):
         key = (r["suite"], r["kernel"])
@@ -87,20 +89,22 @@ def load_curves():
 
 
 def step_model(points, xmin, xmax):
-    """Right-continuous step curve of the model over [xmin, xmax]."""
+    """Right-continuous step curve of the model over [xmin, xmax], without the
+    steps that are too small to see (they make the PDF files large)."""
     xs, ys = [], []
-    pts = sorted(points)
-    cur = pts[0][1]
-    for x, y in pts:
+    cur = points[0][1]
+    for x, y in points:
         if x > xmax:
             break
         if x <= xmin:
             cur = y
             continue
+        if xs and abs(y - cur) < 2e-4 and x < 1.005 * xs[-1]:
+            continue
         xs.append(x); ys.append(cur)
         xs.append(x); ys.append(y)
         cur = y
-    return [xmin] + xs + [xmax], [pts[0][1] if not xs else ys[0]] + ys + [cur]
+    return [xmin] + xs + [xmax], [points[0][1] if not xs else ys[0]] + ys + [cur]
 
 
 def mrc_grid(data, items, out, panel_h=0.95):
@@ -108,7 +112,7 @@ def mrc_grid(data, items, out, panel_h=0.95):
     under the predicted curve, simulated points on top, ticks only on the
     outer panels, panel title inside. `items` are (suite, kernel) pairs."""
     xmin, xmax = 64, 4 << 20
-    ncols = min(8, len(items))
+    ncols = min(8 if len(items) <= 16 else 7, len(items))
     nrows = -(-len(items) // ncols)
     width, height = max(3.4, 0.875 * ncols), panel_h * nrows + 0.55
     fig, axes = plt.subplots(nrows, ncols, figsize=(width, height), squeeze=False,
@@ -144,8 +148,10 @@ def mrc_grid(data, items, out, panel_h=0.95):
             side.set_visible(False)
         ax.tick_params(length=0, pad=1.2, labelsize=5.8, colors="#3d3d3a")
         ax.set_facecolor("#fbfbfa")
-    for ax in axes.flat[len(items):]:
-        ax.axis("off")
+    for index in range(len(items), nrows * ncols):
+        axes.flat[index].axis("off")
+        if nrows > 1:  # the panel above is the lowest one in its column
+            axes.flat[index - ncols].tick_params(labelbottom=True)
     handles = [
         Line2D([], [], color=C_MODEL, lw=1.3, label="analytical prediction"),
         Line2D([], [], ls="none", marker="o", ms=2.6, mfc=C_CG, mec="none", label="Cachegrind"),
@@ -188,7 +194,7 @@ def grouped_heatmap(data, suite, kernels, sizes, out):
     for j_, kernel in enumerate(kernels):
         d = data[(suite, kernel)]
         cg = dict(d["cachegrind"])
-        model = sorted(d["model"])
+        model = d["model"]
         for i_, (_, sz, kind) in enumerate(rows):
             if sz is None:
                 allsz = sorted(cg)
@@ -201,7 +207,9 @@ def grouped_heatmap(data, suite, kernels, sizes, out):
                 e = abs(sim - pred)
             V[i_, j_] = 100 * v; E[i_, j_] = 100 * e
     fig, ax = plt.subplots(figsize=(7.0 if len(kernels) > 12 else 3.4, 0.118 * len(rows) + 0.62))
-    vmax = min(20.0, max(1.0, float(np.nanmax(E))))
+    # One cell on a moving cliff must not hide the differences of the others.
+    limit, largest = 4.0, float(np.nanmax(E))
+    vmax = min(limit, max(1.0, largest))
     im = ax.imshow(E, cmap=BLUES, vmin=0, vmax=vmax, aspect="auto")
     fs = 4.8 if len(kernels) > 12 else 5.4
     for i_ in range(len(rows)):
@@ -229,7 +237,7 @@ def grouped_heatmap(data, suite, kernels, sizes, out):
     for g in range(0, len(rows), 2):
         ax.add_patch(Rectangle((-0.5, g - 0.5), len(kernels), 2, fill=False,
                                edgecolor="#1a1a19", lw=0.7, zorder=5, clip_on=False))
-    cb = fig.colorbar(im, ax=ax, fraction=0.03, pad=0.015, aspect=18)
+    cb = fig.colorbar(im, ax=ax, fraction=0.03, pad=0.015, aspect=18, extend="max" if largest > limit else "neither")
     cb.set_label("|pred. − sim.| (pp)", fontsize=fs + 0.4)
     cb.ax.tick_params(labelsize=fs, length=1.5)
     cb.outline.set_linewidth(0.3)
@@ -243,7 +251,7 @@ def size_errors(data, out):
     """Per-size mean/max error per suite (the basis for choosing the sizes shown)."""
     per = defaultdict(list)
     for (suite, kernel), d in data.items():
-        model = sorted(d["model"])
+        model = d["model"]
         for sz, sr in d["cachegrind"]:
             per[(suite, int(sz))].append(abs(model_at(model, sz) - sr) * 100)
     with open(ROOT / "tables" / f"{out}.csv", "w", newline="") as f:
@@ -256,7 +264,7 @@ def error_cdf(out):
     errs = defaultdict(list)
     data = load_curves()
     for (suite, kernel), d in data.items():
-        model = sorted(d["model"])
+        model = d["model"]
         for s, sr in d["cachegrind"]:
             pr = model[0][1]
             for x, y in model:
@@ -299,9 +307,9 @@ def main():
     rest_items = [("polybench", k) for k in poly if k not in triangular]
     mrc_grid(data, main_items, "mrc-main")
     mrc_grid(data, rest_items, "mrc-appendix")
-    # Sizes at which no kernel of either suite sits on a moving cliff (per-size
-    # error means/maxima are in tables/size-errors.csv); the cliffs are
-    # summarized in the text and visible in the curve figures.
+    # Representative sizes away from the moving cliffs, except for deriche at
+    # 48 KiB (per-size error means/maxima are in tables/size-errors.csv); the
+    # cliffs are summarized in the text and visible in the curve figures.
     sizes = [512, 8 << 10, 48 << 10, 128 << 10]
     grouped_heatmap(data, "polybench", poly, sizes, "polybench-heatmap")
     grouped_heatmap(data, "einsum", einsum, sizes, "einsum-heatmap")

@@ -3,8 +3,9 @@
 prediction time per kernel (results/prediction-time.csv), analysis vs
 simulation cost against problem size (results/size-scaling.csv) and the
 parallel model's analysis time against T (../parallel/tables/analysis-time.csv).
-Output: figures/{derive-vs-predict,size-scaling}.{pdf,png}, and README.md, which describes the
-full data set, when every kernel is there
+With results/symbolic-polybench.csv, it also draws the time of each workflow stage.
+Output: figures/{derive-vs-predict,size-scaling,stage-times}.{pdf,png}, and README.md, which
+describes the full data set, when every kernel is there
 """
 import csv, os, statistics, subprocess, sys
 from pathlib import Path
@@ -95,6 +96,31 @@ def size_scaling(rows):
     save(fig, "size-scaling")
 
 
+def stage_times(rows):
+    """Distribution over the PolyBench kernels, on the time axis of the paper's figure."""
+    stages = (("Derivation", "derivation_seconds"), ("Instantiation", "instantiation_seconds"),
+              ("12-way associativity", "assoc_seconds"))
+    fig, axes = plt.subplots(1, len(stages), figsize=(7.0, 1.3), sharey=True)
+    for ax, (title, key) in zip(axes, stages):
+        times = np.array([float(r[key]) for r in rows])
+        exponents = np.log10(times)
+        if len(times) > 2:
+            for body in ax.violinplot(exponents, positions=[0], orientation="horizontal", widths=1.4,
+                                      showextrema=False)["bodies"]:
+                body.set(facecolor="#f7c6a9", edgecolor="#f0752f", alpha=1, lw=0.8)
+        offsets = np.linspace(-0.25, 0.25, len(times)) if len(times) > 1 else [0]
+        ax.plot(exponents, offsets, ls="none", marker="o", ms=2.2, color="#d95f1e")
+        ax.plot([np.median(exponents)] * 2, [-0.35, 0.35], color="black", lw=1.4)
+        ax.set_xlim(-3, 3); ax.set_ylim(-1, 1)
+        ax.set_xticks([-3, -1, 1, 3]); ax.set_xticklabels([f"$10^{{{e}}}$" for e in (-3, -1, 1, 3)])
+        ax.set_yticks([0]); ax.set_yticklabels([f"PolyBench\n({len(times)} kernels)"])
+        ax.set_title(title, pad=3)
+        despine(ax, axis="x")
+    fig.supxlabel("wall-clock time (s, log scale), bar: median", fontsize=7)
+    fig.tight_layout(pad=0.3, w_pad=1.0)
+    save(fig, "stage-times")
+
+
 def main():
     timing = Path(os.environ.get("FA_TIMING_CSV", NEWDATA / "predictions" / "timing.csv"))
     derive = {(r["suite"], r["kernel"]): float(r["wall_seconds"]) for r in read_rows(timing)}
@@ -109,6 +135,9 @@ def main():
                  f"{len(missing)} of them without a derivation time, {len(scaling)} problem sizes")
     derive_vs_predict({k: derive[k] for k in predict}, predict)
     size_scaling(scaling)
+    stages = OUT / "results" / "symbolic-polybench.csv"
+    if stages.exists():
+        stage_times(read_rows(stages))
     if len(predict) < kernel_count():
         print(f"[cost] figures of {len(predict)} kernels in {FIG}")
         return

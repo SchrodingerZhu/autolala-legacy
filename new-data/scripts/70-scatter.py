@@ -27,7 +27,7 @@ def fa_points():
     for r in rows:
         if r["source"] != "cachegrind":
             continue
-        m = sorted(model[(r["suite"], r["kernel"])]); x = float(r["cache_bytes"]); pr = m[0][1]
+        m = model[(r["suite"], r["kernel"])]; x = float(r["cache_bytes"]); pr = m[0][1]
         for cx, cy in m:
             if cx <= x: pr = cy
             else: break

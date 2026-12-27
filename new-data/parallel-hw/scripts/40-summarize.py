@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage 4: errors per (kernel, T) and the README.
+"""Stage 4: errors per (kernel, T), the plotted curves (tables/curves.csv) and the README.
 
   model_vs_hw_pp   MAE(model curve, exact LRU curve of the hardware trace), percentage points
   model_vs_hw_mape MAPE(model curve, exact LRU curve), percent, over grid points where the
@@ -70,6 +70,7 @@ def meta_field(text, key):
 
 
 def evaluate(kernel, threads):
+    """The errors of one configuration and the points of its two curves."""
     curves = load_curves(kernel, threads)
     if curves is None:
         return None
@@ -92,6 +93,8 @@ def evaluate(kernel, threads):
                          abs(P.get("shared_portion", shared) - shared),
                          abs(P.get("cold_portion", cold) - cold)) if P else float("nan")
     ticks = meta_field(H.get("trace_meta", ""), "ticks")
+    points = [{"kernel": kernel, "threads": threads, "cache_kib": x * LINE_BYTES / 1024, "hardware": e, "model": m}
+              for x, e, m in zip(sizes, exact, model) if x > 0]
     return {
         "kernel": kernel, "threads": threads, "accesses": N,
         "model_vs_hw_pp": mae(model, exact), "model_vs_hw_mape": mape(model, exact),
@@ -103,7 +106,7 @@ def evaluate(kernel, threads):
         "private_ri_ks": ks(pm, private_hw),
         "analysis_seconds": M["elapsed_seconds"], "trace_ticks": ticks,
         "replay_seconds": H.get("replay_wall_seconds", float("nan")),
-    }
+    }, points
 
 
 def write_csv(path, rows):
@@ -116,9 +119,11 @@ def write_csv(path, rows):
 
 
 def main():
-    rows = [r for k in KERNEL_NAMES for t in THREADS if (r := evaluate(k, t))]
-    if not rows:
+    results = [r for k in KERNEL_NAMES for t in THREADS if (r := evaluate(k, t))]
+    if not results:
         sys.exit(f"{RAW} has no configuration with a model and a replay")
+    rows = [errors for errors, _ in results]
+    write_csv(TABLES / "curves.csv", [p for _, points in results for p in points])
     write_csv(TABLES / "by-kernel-threads.csv", rows)
     by_t = []
     for t in THREADS:

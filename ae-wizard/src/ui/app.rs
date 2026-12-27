@@ -1,11 +1,12 @@
 //! State of the screens, and the run that they control.
 
 use std::collections::HashMap;
-use std::mem;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use std::{env, mem};
 
 use anyhow::Result;
 use crossterm::event::{
@@ -226,6 +227,28 @@ impl App {
         self.clear = true;
     }
 
+    /// Remove the images that the terminal shows, because the next ones can have a different size.
+    pub fn clear_images(&mut self) {
+        self.clear |= self.graphics.sends_images();
+    }
+
+    /// Open the report in the browser of this computer.
+    fn open_report(&mut self) {
+        let Some(html) = self.html.clone() else {
+            self.say("There is no report yet. Start the run first.");
+            return;
+        };
+        let path = html.display();
+        let message = if self.env.in_container {
+            format!("Open this file in a browser. On the host, it is in the directory that you mounted: {path}")
+        } else if open_in_browser(&html) {
+            format!("The browser opens the report. If it does not, open this file: {path}")
+        } else {
+            format!("This terminal has no browser. Copy the directory of this file to a computer with a browser: {path}")
+        };
+        self.say(message);
+    }
+
     /// The item of the report that is selected on the first screen.
     pub fn selected_item(&self) -> Option<&Item> {
         self.report.as_ref()?.items.get(self.home.row.checked_sub(1)?)
@@ -371,9 +394,11 @@ impl App {
     }
 
     fn show_report(&mut self, report: Report, html: Option<PathBuf>) {
-        self.report = Some(report);
+        let first = self.report.replace(report).is_none();
         self.html = html.or(self.html.take());
-        self.detail.forget_pictures();
+        if first {
+            home::show_results(self);
+        }
     }
 
     /// Take over the results of the background threads.
@@ -468,6 +493,7 @@ impl App {
             self.say("The run is finished.");
         }
         self.refresh_estimate();
+        home::show_results(self);
     }
 
     /// Stop all children. Called after the terminal is restored.
@@ -520,21 +546,28 @@ impl App {
     /// The first click on a row selects it, and the second one opens it.
     fn on_row(&mut self, row: usize) {
         let selected = match self.screen {
-            Screen::Home => &mut self.home.row,
+            Screen::Home => {
+                let open = row == 0 || self.home.row == row;
+                home::select(self, row);
+                if open {
+                    self.on_key(KeyCode::Enter.into());
+                }
+                return;
+            }
             Screen::Options => &mut self.options.row,
             Screen::License => self.license.focus(),
             Screen::Demo => &mut self.demo.row,
             Screen::Detail | Screen::Help => return,
         };
-        let open = mem::replace(selected, row) == row || (self.screen == Screen::Home && row == 0);
-        if open {
+        if mem::replace(selected, row) == row {
             self.on_key(KeyCode::Enter.into());
         }
     }
 
     fn scroll(&mut self, lines: isize) {
         match self.screen {
-            Screen::Home => self.home.scroll.by(lines),
+            Screen::Home if self.home.row == 0 => self.home.scroll.by(lines),
+            Screen::Home => self.detail.scroll.by(lines),
             Screen::Detail => self.detail.scroll.by(lines),
             Screen::Options => self.options.scroll.by(lines),
             Screen::Demo => self.demo.scroll.by(lines),
@@ -571,6 +604,7 @@ impl App {
             KeyCode::Char('?') => self.open(Screen::Help),
             KeyCode::Char('o') => self.open(Screen::Options),
             KeyCode::Char('d') => self.open(Screen::Demo),
+            KeyCode::Char('b') => self.open_report(),
             code => match self.screen {
                 Screen::Home => home::on_key(self, code),
                 Screen::Detail => detail::on_key(self, code),
@@ -654,7 +688,7 @@ impl App {
         let mut hits = Hits::new();
         let hints = match self.screen {
             Screen::Home => home::draw(self, frame, body, &mut hits),
-            Screen::Detail => detail::draw(self, frame, body),
+            Screen::Detail => detail::draw_screen(self, frame, body),
             Screen::Options => options::draw(self, frame, body, &mut hits),
             Screen::License => license::draw(self, frame, body, &mut hits),
             Screen::Demo => demo::draw(self, frame, body, &mut hits),
@@ -697,6 +731,30 @@ impl App {
     }
 }
 
+/// Start the program that opens files on this desktop. It returns false when there is no desktop.
+fn open_in_browser(html: &Path) -> bool {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else if ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|name| env::var_os(name).is_some()) {
+        "xdg-open"
+    } else {
+        return false;
+    };
+    let child = Command::new(program)
+        .arg(html)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    match child {
+        Ok(mut child) => {
+            thread::spawn(move || child.wait());
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// Up, Down and the page keys for a screen that contains only text.
 pub fn scroll_key(scroll: &mut widgets::Scroll, code: KeyCode) {
     match code {
@@ -723,15 +781,15 @@ Press Enter on the first screen. The program runs all experiments and compares t
 the paper. You do not need the other screens for this.
 
 First screen
-  Enter          Start, stop or continue the run. On a list row: open the row.
-  Up, Down       Select the button or a table or figure of the paper
-  PgUp, PgDn     Scroll the text next to the list
-
-A table or figure
-  Left, Right    Show the tables, the figure of the paper, and the figure of this run
-  Up, Down       Scroll
+  Enter          Start, stop or continue the run
+  Up, Down       Select a table or figure of the paper. The figure of the paper and the figure \
+of this run appear next to the list.
+  Left, Right    Change between the figures and the numbers
+  PgUp, PgDn     Scroll the text
+  Enter          On a table or figure: use the full screen. Esc goes back.
 
 All screens
+  b              Open the report with all figures in the browser
   o              Options. A normal run does not need them.
   d              Derivation example: the analysis of one small program, step by step
   Esc            Go back

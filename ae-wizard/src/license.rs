@@ -17,7 +17,7 @@ use crate::config;
 use crate::db::StateDb;
 use crate::types::{EnvInfo, ParallelConfig};
 
-const KEY_VARIABLE: &str = "SYMBOLICA_LICENSE";
+pub const KEY_VARIABLE: &str = "SYMBOLICA_LICENSE";
 const KEY_SETTING: &str = "symbolica_license";
 /// Hidden subcommand of `autolala-ae` that runs [`check_in_this_process`].
 pub const CHECK_COMMAND: &str = "check-license";

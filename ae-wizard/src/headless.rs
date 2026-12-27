@@ -381,7 +381,10 @@ fn report_path_text(env: &EnvInfo, html: &Path) -> String {
     } else {
         ""
     };
-    format!("\nThe report shows all tables and figures next to the paper{place}:\n{}\n", html.display())
+    format!(
+        "\nThe report shows the figures of the paper next to the figures of this run. Open it\nin a browser and make your own decision{place}:\n{}\n",
+        html.display()
+    )
 }
 
 /// The rows of `table`. When the columns do not fit next to each other, they follow in groups.
@@ -461,7 +464,7 @@ fn summary_text(report: &Report) -> String {
     out
 }
 
-/// The items of `dataset`, such as `REPRODUCED: Figure 8, Table 5`.
+/// The items of `dataset`, such as `AGREES: Figure 8, Table 5`.
 fn results_by_status(report: &Report, dataset: DatasetId) -> Vec<String> {
     let mut groups: Vec<(Status, Vec<&str>)> = Vec::new();
     for item in report.items.iter().filter(|item| item.dataset == dataset) {

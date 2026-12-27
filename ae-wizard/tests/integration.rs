@@ -189,7 +189,7 @@ fn environment_and_safe_parallelism_defaults() {
 #[test]
 fn paper_figures_are_visible_in_a_7_bit_terminal() {
     let engine = GraphicsEngine::detect(GraphicsMode::Ascii, false);
-    for id in ["mrc-main", "error-cdf", "size-scaling"] {
+    for id in ["mrc-main", "assoc-scatter", "size-scaling"] {
         let mut picture = Picture::decode(figure_png(id).expect("embedded figure")).expect("PNG");
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
         terminal

@@ -12,6 +12,9 @@ pub const LL_ASSOC: usize = 16;
 pub const ROW_ALIGN: usize = 8;
 pub const ASSOC_CONV_MAX_POINTS: usize = 200_000;
 
+/// Commands of a dataset, in the directory of the dataset.
+pub const COMMANDS_FILE: &str = "commands.log";
+
 /// 11 Einsum tensor-contraction kernels (exact order from `new-data/scripts/00-env.sh`).
 pub const EINSUM_KERNELS: &[&str] = &[
     "batch_matmul",
@@ -27,8 +30,44 @@ pub const EINSUM_KERNELS: &[&str] = &[
     "weighted_model_counting_pattern",
 ];
 
-/// 21 PolyBench constant-size kernels (exact order from `new-data/scripts/00-env.sh`).
+/// 31 PolyBench constant-size kernels (exact order from `new-data/scripts/00-env.sh`).
 pub const POLYBENCH_KERNELS: &[&str] = &[
+    "2mm",
+    "3mm",
+    "adi",
+    "atax",
+    "bicg",
+    "cholesky",
+    "convolution",
+    "correlation",
+    "covariance",
+    "deriche",
+    "doitgen",
+    "durbin",
+    "fdtd-2d",
+    "floyd_warshall",
+    "gemm",
+    "gemver",
+    "gesummv",
+    "gramschmidt",
+    "heat-3d",
+    "jacobi-1d",
+    "jacobi-2d",
+    "lu",
+    "ludcmp",
+    "mvt",
+    "nussinov",
+    "seidel-2d",
+    "symm",
+    "syr2k",
+    "syrk",
+    "trisolve",
+    "trmm",
+];
+
+/// PolyBench kernels with symbolic loop bounds in `analyzer/misc/polybench/symbolic`. The
+/// derivation times and the hardware counters use these kernels.
+pub const SYMBOLIC_POLYBENCH_KERNELS: &[&str] = &[
     "3mm",
     "atax",
     "bicg",
@@ -51,26 +90,6 @@ pub const POLYBENCH_KERNELS: &[&str] = &[
     "trisolve",
     "trmm",
 ];
-
-/// The ten further PolyBench kernels of the author response. They complete the 31 kernels, but
-/// they are kept apart because the tables and figures of the paper cover the 21 kernels above.
-pub const ADDITIONAL_POLYBENCH_KERNELS: &[&str] = &[
-    "jacobi-1d",
-    "adi",
-    "2mm",
-    "durbin",
-    "deriche",
-    "jacobi-2d",
-    "fdtd-2d",
-    "nussinov",
-    "ludcmp",
-    "heat-3d",
-];
-
-/// Suite name of [`ADDITIONAL_POLYBENCH_KERNELS`] in item keys and output files.
-pub const ADDITIONAL_SUITE: &str = "polybench-additional";
-
-pub const QUICK_ADDITIONAL_KERNELS: &[&str] = &["jacobi-1d"];
 
 /// Symbolic PolyBench kernels whose derivation is timed in quick mode.
 pub const QUICK_SYMBOLIC_KERNELS: &[&str] = &["atax", "gemm"];
@@ -209,7 +228,7 @@ pub fn kernels_for(dataset: DatasetId, mode: RunMode) -> Vec<(String, String)> {
                 .iter()
                 .map(|(s, k)| ((*s).to_string(), (*k).to_string()))
                 .collect(),
-            RunMode::Full => all_accuracy_kernels(),
+            RunMode::Full => suite_kernels(SYMBOLIC_POLYBENCH_KERNELS),
         },
         DatasetId::ParallelHw => parallel_kernels_for(mode)
             .iter()
@@ -218,31 +237,23 @@ pub fn kernels_for(dataset: DatasetId, mode: RunMode) -> Vec<(String, String)> {
     }
 }
 
-/// The author-response kernels that `fa-accuracy` and `cost` cover in `mode`.
-pub fn additional_kernels_for(mode: RunMode) -> &'static [&'static str] {
-    match mode {
-        RunMode::Quick => QUICK_ADDITIONAL_KERNELS,
-        RunMode::Full => ADDITIONAL_POLYBENCH_KERNELS,
-    }
-}
-
 /// The symbolic-size PolyBench kernels whose derivation `cost` times in `mode`.
 pub fn symbolic_kernels_for(mode: RunMode) -> &'static [&'static str] {
     match mode {
         RunMode::Quick => QUICK_SYMBOLIC_KERNELS,
-        RunMode::Full => POLYBENCH_KERNELS,
+        RunMode::Full => SYMBOLIC_POLYBENCH_KERNELS,
     }
 }
 
 pub fn all_accuracy_kernels() -> Vec<(String, String)> {
-    let mut out = Vec::with_capacity(EINSUM_KERNELS.len() + POLYBENCH_KERNELS.len());
-    for k in EINSUM_KERNELS {
-        out.push(("einsum".to_string(), (*k).to_string()));
-    }
-    for k in POLYBENCH_KERNELS {
-        out.push(("polybench".to_string(), (*k).to_string()));
-    }
-    out
+    suite_kernels(POLYBENCH_KERNELS)
+}
+
+/// The Einsum kernels and the given PolyBench kernels as `(suite, kernel)`.
+fn suite_kernels(polybench: &[&str]) -> Vec<(String, String)> {
+    let einsum = EINSUM_KERNELS.iter().map(|k| ("einsum", *k));
+    let polybench = polybench.iter().map(|k| ("polybench", *k));
+    einsum.chain(polybench).map(|(s, k)| (s.to_string(), k.to_string())).collect()
 }
 
 pub fn parallel_kernels_for(mode: RunMode) -> &'static [(&'static str, &'static str)] {
@@ -314,7 +325,7 @@ pub fn kernel_mlir_path(repo_root: &Path, suite: &str, kernel: &str) -> PathBuf 
             .join("kernels")
             .join("einsum")
             .join(format!("{kernel}.mlir")),
-        "polybench" | ADDITIONAL_SUITE => repo_root
+        "polybench" => repo_root
             .join("analyzer")
             .join("misc")
             .join("polybench")
@@ -351,10 +362,6 @@ pub fn stages_for(dataset: DatasetId, mode: RunMode) -> Vec<StageSpec> {
                 .into_iter()
                 .map(|(s, k)| format!("{s}/{k}"))
                 .collect();
-            let additional = additional_kernels_for(mode)
-                .iter()
-                .map(|k| format!("{ADDITIONAL_SUITE}/{k}"));
-            let with_additional: Vec<String> = kernels.iter().cloned().chain(additional).collect();
             let cg_n = cachegrind_sizes(mode).len();
             let d4_n = dinero_sizes(mode).len();
             vec![
@@ -363,7 +370,7 @@ pub fn stages_for(dataset: DatasetId, mode: RunMode) -> Vec<StageSpec> {
                     label: "Derive the miss-ratio curves".to_string(),
                     description: "Derive fully associative MRCs with `analyzer barvinok --infinite-repeat`."
                         .to_string(),
-                    items: with_additional.clone(),
+                    items: kernels.clone(),
                 },
                 StageSpec {
                     id: "cachegrind".to_string(),
@@ -371,7 +378,7 @@ pub fn stages_for(dataset: DatasetId, mode: RunMode) -> Vec<StageSpec> {
                     description: format!(
                         "Simulate fully associative LRU across {cg_n} cache sizes per kernel via `cachegrind-runner`."
                     ),
-                    items: with_additional,
+                    items: kernels.clone(),
                 },
                 StageSpec {
                     id: "dinero".to_string(),
@@ -480,13 +487,6 @@ pub fn stages_for(dataset: DatasetId, mode: RunMode) -> Vec<StageSpec> {
                     description: "Time the symbolic derivation and the curve instantiation of each PolyBench kernel on all threads."
                         .to_string(),
                     items: symbolic_kernels_for(mode).iter().map(ToString::to_string).collect(),
-                },
-                StageSpec {
-                    id: "additional_derivation".to_string(),
-                    label: "Time the other ten PolyBench kernels".to_string(),
-                    description: "Time the derivation of the additional PolyBench kernels on all threads."
-                        .to_string(),
-                    items: additional_kernels_for(mode).iter().map(ToString::to_string).collect(),
                 },
                 StageSpec {
                     id: "summarize_plot".to_string(),
@@ -615,7 +615,7 @@ pub fn default_plots_for(dataset: DatasetId, mode: RunMode, env: &EnvInfo) -> Ve
                     dataset,
                     "mrc-appendix",
                     "Miss-Ratio Curves (Appendix)",
-                    "Remaining 16 PolyBench kernels: analytical curve vs Cachegrind & Dinero IV.",
+                    "Remaining 26 PolyBench kernels: analytical curve vs Cachegrind & Dinero IV.",
                     &ref_fig,
                     &rep_fig,
                 ),
@@ -690,6 +690,14 @@ pub fn default_plots_for(dataset: DatasetId, mode: RunMode, env: &EnvInfo) -> Ve
                     "size-scaling",
                     "Problem-Size Scaling (O(1) vs O(N^k))",
                     "Flat O(1) analytical derivation time vs growing Cachegrind, Dinero IV, and trace generation time.",
+                    &ref_fig,
+                    &rep_fig,
+                ),
+                make_plot(
+                    dataset,
+                    "stage-times",
+                    "Time of Each Workflow Stage",
+                    "Derivation, instantiation and 12-way conversion time of the symbolic PolyBench kernels.",
                     &ref_fig,
                     &rep_fig,
                 ),
@@ -794,8 +802,9 @@ mod tests {
                 assert!(!plots.is_empty(), "{dataset} {mode} has no plots");
             }
         }
-        assert_eq!(kernels_for(DatasetId::FaAccuracy, RunMode::Full).len(), 32);
+        assert_eq!(kernels_for(DatasetId::FaAccuracy, RunMode::Full).len(), 42);
         assert_eq!(kernels_for(DatasetId::FaAccuracy, RunMode::Quick).len(), 4);
+        assert_eq!(kernels_for(DatasetId::HwCounters, RunMode::Full).len(), 32);
         assert_eq!(kernels_for(DatasetId::ParallelHw, RunMode::Full).len(), 6);
         assert_eq!(kernels_for(DatasetId::ParallelHw, RunMode::Quick).len(), 2);
     }

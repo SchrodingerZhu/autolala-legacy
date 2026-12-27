@@ -225,6 +225,12 @@ impl GraphicsEngine {
         )
     }
 
+    /// Columns that `picture` covers in an area of `width` x `height` cells.
+    pub fn fitted_width(&self, picture: &Picture, width: u16, height: u16) -> u16 {
+        let image = &picture.image;
+        fit_cell_grid(image.width(), image.height(), width, height, self.caps.font_size).0
+    }
+
     /// Fit `picture` into `area` and keep its proportions.
     pub fn render_picture(&self, frame: &mut Frame, area: Rect, picture: &mut Picture) {
         if area.is_empty() {
@@ -237,7 +243,7 @@ impl GraphicsEngine {
                 picture.protocol = Some((mode, protocol));
             }
             if let Some((_, protocol)) = &mut picture.protocol {
-                let resize = Resize::Fit(Some(FilterType::Triangle));
+                let resize = Resize::Scale(Some(FilterType::Triangle));
                 let size = protocol.size_for(resize.clone(), area.into());
                 let target = top_center(area, size.width, size.height);
                 frame.render_stateful_widget(
@@ -269,69 +275,73 @@ impl GraphicsEngine {
         }
     }
 
-    /// Draw miss-ratio curves over the cache size. The horizontal axis is logarithmic when the
-    /// sizes differ by a large factor. Dashed series are drawn as points.
+    /// Draw `series` in `axes`. Dashed series are drawn as points. `named` writes the names of the
+    /// axes and the curves into the chart. A small chart has no space for them: use [`Self::legend`].
     pub fn render_curves(
         &self,
         buf: &mut Buffer,
         area: Rect,
-        x_label: &str,
-        y_label: &str,
+        axes: &Axes,
         series: &[CurveSeries],
+        named: bool,
     ) {
-        let sizes = || series.iter().flat_map(|s| &s.points).map(|p| p.x).filter(|x| *x > 0.0);
-        let smallest = sizes().fold(f64::INFINITY, f64::min);
-        let largest = sizes().fold(0.0, f64::max);
-        let log = largest > 32.0 * smallest;
-        let curves: Vec<CurvePoints> = series
-            .iter()
-            .map(|s| {
-                s.points
-                    .iter()
-                    .filter(|p| p.x.is_finite() && p.y.is_finite() && (!log || p.x > 0.0))
-                    .map(|p| (if log { p.x.log2() } else { p.x }, p.y))
-                    .collect()
-            })
-            .collect();
-        let (x_bounds, y_bounds) = compute_curve_bounds(&curves);
-
-        let plain = self.is_ascii() || self.caps.max_colors < 8;
-        let names: Vec<String> = series
-            .iter()
-            .zip(CURVE_STYLES.iter().cycle())
-            .map(|(s, (_, marker))| if plain { format!("{marker} {}", s.name) } else { s.name.clone() })
-            .collect();
+        let curves: Vec<CurvePoints> = series.iter().map(|s| axes.positions(s)).collect();
+        let plain = self.is_plain();
         let datasets = series
             .iter()
             .zip(&curves)
-            .zip(&names)
             .zip(CURVE_STYLES.iter().cycle())
-            .map(|(((s, points), name), &(color, marker))| {
+            .map(|((s, points), &(color, marker))| {
+                let name = if plain { format!("{marker} {}", s.name) } else { s.name.clone() };
                 let marker = match (plain, s.dashed) {
                     (true, _) => Marker::Custom(marker),
                     (false, true) => Marker::Dot,
                     (false, false) => Marker::Braille,
                 };
                 let graph = if s.dashed { GraphType::Scatter } else { GraphType::Line };
-                Dataset::default()
-                    .name(name.as_str())
+                let dataset = Dataset::default()
                     .marker(marker)
                     .graph_type(graph)
                     .style(Style::new().fg(color))
-                    .data(points)
+                    .data(points);
+                if named { dataset.name(name) } else { dataset }
             })
             .collect();
 
-        let labels = |[low, high]: [f64; 2], log: bool| {
-            [low, 0.5 * (low + high), high]
-                .map(|v| Span::raw(format_axis_value(if log { v.exp2() } else { v })))
+        let axis = |label: &'static str, scale: &Scale| {
+            let axis = Axis::default().bounds(scale.range).labels(scale.labels());
+            if named { axis.title(label) } else { axis }
         };
         Chart::new(datasets)
-            .x_axis(Axis::default().title(x_label).bounds(x_bounds).labels(labels(x_bounds, log)))
-            .y_axis(Axis::default().title(y_label).bounds(y_bounds).labels(labels(y_bounds, false)))
+            .x_axis(axis(axes.x_label, &axes.x))
+            .y_axis(axis(axes.y_label, &axes.y))
             .legend_position(Some(LegendPosition::TopRight))
             .hidden_legend_constraints((Constraint::Ratio(3, 4), Constraint::Ratio(1, 2)))
             .render(area, buf);
+    }
+
+    /// The names of the curves and of the axes, for charts that do not contain them.
+    pub fn legend(&self, axes: &Axes, series: &[CurveSeries]) -> Vec<Span<'static>> {
+        let mut parts: Vec<Span> = series
+            .iter()
+            .zip(CURVE_STYLES.iter().cycle())
+            .map(|(s, &(color, marker))| {
+                let marker = match (self.is_plain(), s.dashed) {
+                    (true, _) => marker,
+                    (false, true) => '•',
+                    (false, false) => '─',
+                };
+                Span::styled(format!("{marker} {}", s.name), Style::new().fg(color))
+            })
+            .collect();
+        parts.push(format!("x: {}", axes.x_label).into());
+        parts.push(format!("y: {}", axes.y_label).into());
+        parts
+    }
+
+    /// Curves need different characters, because the terminal has no colors or no Braille dots.
+    fn is_plain(&self) -> bool {
+        self.is_ascii() || self.caps.max_colors < 8
     }
 
     /// Change a finished screen to what the terminal can show: 7-bit characters in ASCII mode, and
@@ -902,6 +912,69 @@ fn color_dist_sq(a: [u8; 3], b: [u8; 3]) -> i32 {
 
 type CurvePoints = Vec<(f64, f64)>;
 
+/// The values that one axis covers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Scale {
+    log: bool,
+    /// Positions of the first and the last value: logarithms on a logarithmic axis.
+    range: [f64; 2],
+}
+
+impl Scale {
+    pub const fn linear(first: f64, last: f64) -> Self {
+        Self { log: false, range: [first, last] }
+    }
+
+    pub fn log(first: f64, last: f64) -> Self {
+        Self { log: true, range: [first.log2(), last.log2()] }
+    }
+
+    fn position(&self, value: f64) -> f64 {
+        if self.log { value.log2() } else { value }
+    }
+
+    fn labels(&self) -> [Span<'static>; 3] {
+        let [first, last] = self.range;
+        [first, 0.5 * (first + last), last]
+            .map(|v| Span::raw(format_axis_value(if self.log { v.exp2() } else { v })))
+    }
+}
+
+/// Names and scales of the two axes of a chart.
+#[derive(Debug, Clone)]
+pub struct Axes {
+    pub x_label: &'static str,
+    pub y_label: &'static str,
+    pub x: Scale,
+    pub y: Scale,
+}
+
+impl Axes {
+    /// Axes that show all points of `series`. The horizontal axis is logarithmic when its values
+    /// differ by a large factor.
+    pub fn fit(x_label: &'static str, y_label: &'static str, series: &[CurveSeries]) -> Self {
+        let values = || series.iter().flat_map(|s| &s.points).map(|p| p.x).filter(|x| *x > 0.0);
+        let smallest = values().fold(f64::INFINITY, f64::min);
+        let largest = values().fold(0.0, f64::max);
+        let log = largest > 32.0 * smallest;
+        let mut axes =
+            Self { x_label, y_label, x: Scale { log, range: [0.0, 1.0] }, y: Scale::linear(0.0, 1.0) };
+        let curves: Vec<CurvePoints> = series.iter().map(|s| axes.positions(s)).collect();
+        (axes.x.range, axes.y.range) = compute_curve_bounds(&curves);
+        axes
+    }
+
+    /// Positions of the points that the axes can show.
+    fn positions(&self, series: &CurveSeries) -> CurvePoints {
+        series
+            .points
+            .iter()
+            .map(|p| (self.x.position(p.x), self.y.position(p.y)))
+            .filter(|(x, y)| x.is_finite() && y.is_finite())
+            .collect()
+    }
+}
+
 /// Bounds of both axes for `curves`.
 fn compute_curve_bounds(curves: &[CurvePoints]) -> ([f64; 2], [f64; 2]) {
     let mut min_x = f64::INFINITY;
@@ -1094,7 +1167,8 @@ mod tests {
         let area = Rect::new(0, 0, 60, 14);
         let mut buf = Buffer::empty(area);
         let engine = engine(&terminal("dumb"), 0);
-        engine.render_curves(&mut buf, area, "Cache size (KiB)", "Miss ratio", &series);
+        let axes = Axes::fit("Cache size (KiB)", "Miss ratio", &series);
+        engine.render_curves(&mut buf, area, &axes, &series, true);
         engine.adapt(&mut buf);
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
         assert!(text.is_ascii());

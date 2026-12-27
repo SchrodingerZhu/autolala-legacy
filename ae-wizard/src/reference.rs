@@ -58,6 +58,16 @@ pub struct ParallelRow {
     pub private_ri_ks: f64,
 }
 
+/// One capacity of the curves of one multithreaded kernel. Ratios are in `[0, 1]`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ParallelCurvePoint {
+    pub kernel: String,
+    pub threads: usize,
+    pub cache_kib: f64,
+    pub hardware: f64,
+    pub model: f64,
+}
+
 /// L1D refill ratio on a Cortex-X925 and the 64 KiB simulations and predictions next to it.
 #[derive(Debug, Clone, Deserialize)]
 pub struct HardwareRow {
@@ -72,20 +82,6 @@ pub struct HardwareRow {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct KernelSeconds {
-    pub suite: String,
-    pub kernel: String,
-    pub seconds: f64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct PredictionLatency {
-    pub suite: String,
-    pub kernel: String,
-    pub median_ms: f64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
 pub struct ScalingRow {
     pub kernel: String,
     pub n: usize,
@@ -94,16 +90,6 @@ pub struct ScalingRow {
     pub cachegrind_seconds: f64,
     pub trace_seconds: f64,
     pub dinero_seconds: f64,
-}
-
-/// The ten PolyBench kernels that the author response adds to the 21 in the paper.
-#[derive(Debug, Clone, Deserialize)]
-pub struct AdditionalKernel {
-    pub kernel: String,
-    pub derivation_seconds: f64,
-    pub mean_error_pp: f64,
-    pub median_error_pp: f64,
-    pub max_error_pp: f64,
 }
 
 /// Wall time of one checkpointed item on the machine that calibrates the time estimate.
@@ -136,12 +122,27 @@ macro_rules! embedded {
 embedded!(accuracy_points, AccuracyPoint, "accuracy-points.csv");
 embedded!(assoc_points, AssocPoint, "associativity-points.csv");
 embedded!(parallel_rows, ParallelRow, "parallel-scaling.csv");
+embedded!(parallel_curves, ParallelCurvePoint, "parallel-curves.csv");
 embedded!(hardware_rows, HardwareRow, "hardware-counters.csv");
-embedded!(derivation_seconds, KernelSeconds, "derivation-seconds.csv");
-embedded!(prediction_latency, PredictionLatency, "prediction-ms.csv");
 embedded!(size_scaling, ScalingRow, "size-scaling.csv");
-embedded!(additional_kernels, AdditionalKernel, "additional-polybench.csv");
 embedded!(item_seconds, ItemSeconds, "item-seconds.csv");
+
+macro_rules! value_files {
+    ($($file:literal),+ $(,)?) => {
+        /// The authors' values as `(file name, content)`, for a reader who compares them directly.
+        pub const VALUE_FILES: &[(&str, &str)] =
+            &[$(($file, include_str!(concat!("../reference/", $file)))),+];
+    };
+}
+
+value_files!(
+    "accuracy-points.csv",
+    "associativity-points.csv",
+    "parallel-scaling.csv",
+    "parallel-curves.csv",
+    "hardware-counters.csv",
+    "gb10-counters.csv",
+);
 
 /// Raw `perf` counts from the authors' NVIDIA GB10 (`suite,kernel,run,l1d_cache,...`).
 pub const GB10_COUNTERS_CSV: &str = include_str!("../reference/gb10-counters.csv");
@@ -189,7 +190,7 @@ pub fn expected_item_seconds(mode: RunMode, dataset: DatasetId, stage: &str, ite
 
 macro_rules! figures {
     ($($id:literal),+ $(,)?) => {
-        /// PNG of a figure made from the authors' data, by plot id.
+        /// PNG of a figure of the paper, or of a figure made from the authors' data, by plot id.
         pub fn figure_png(id: &str) -> Option<&'static [u8]> {
             match id {
                 $($id => Some(include_bytes!(concat!("../reference/figures/", $id, ".png"))),)+
@@ -204,11 +205,8 @@ figures!(
     "mrc-appendix",
     "polybench-heatmap",
     "einsum-heatmap",
-    "error-cdf",
-    "assoc-error",
     "assoc-mrc",
     "assoc-scatter",
-    "derive-vs-predict",
     "size-scaling",
     "parallel-hw-mrc",
     "hw-vs-sim",
@@ -255,10 +253,10 @@ mod tests {
             ("einsum", "cachegrind", 1024, 473, 0.700),
             ("einsum", "dinero", 0, 187, 2.432),
             ("einsum", "dinero", 1024, 143, 1.328),
-            ("polybench", "cachegrind", 0, 1113, 0.702),
-            ("polybench", "cachegrind", 1024, 903, 0.664),
-            ("polybench", "dinero", 0, 357, 0.825),
-            ("polybench", "dinero", 1024, 273, 0.670),
+            ("polybench", "cachegrind", 0, 1643, 0.791),
+            ("polybench", "cachegrind", 1024, 1333, 0.657),
+            ("polybench", "dinero", 0, 527, 1.045),
+            ("polybench", "dinero", 1024, 403, 0.614),
         ] {
             let selected: Vec<_> = accuracy_points()
                 .iter()
@@ -272,9 +270,9 @@ mod tests {
 
     #[test]
     fn embedded_associativity_and_parallel_rows_give_the_published_means() {
-        assert_eq!(assoc_points().len(), 1600);
+        assert_eq!(assoc_points().len(), 2100);
         let overall = mean(assoc_points().iter().map(AssocPoint::error_pp));
-        assert!((overall - 0.922).abs() < 6e-4, "{overall}");
+        assert!((overall - 0.932).abs() < 6e-4, "{overall}");
         for (threads, expected) in [(2, 1.31), (4, 1.26), (8, 1.53)] {
             let got = mean(
                 parallel_rows()
@@ -287,12 +285,23 @@ mod tests {
     }
 
     #[test]
+    fn embedded_parallel_curves_give_the_published_errors() {
+        for row in parallel_rows() {
+            // The file has no point at size 0, where both curves are 1.
+            let errors: Vec<f64> = parallel_curves()
+                .iter()
+                .filter(|p| p.kernel == row.kernel && p.threads == row.threads)
+                .map(|p| 100.0 * (p.model - p.hardware).abs())
+                .collect();
+            let got = errors.iter().sum::<f64>() / (errors.len() + 1) as f64;
+            assert!((got - row.model_vs_hw_pp).abs() < 0.01, "{} {}: {got}", row.kernel, row.threads);
+        }
+    }
+
+    #[test]
     fn remaining_reference_files_are_complete() {
         assert_eq!(hardware_rows().len(), 32);
-        assert_eq!(derivation_seconds().len(), 32);
-        assert_eq!(prediction_latency().len(), 32);
         assert_eq!(size_scaling().len(), 10);
-        assert_eq!(additional_kernels().len(), 10);
         assert!(!item_seconds().is_empty());
     }
 }

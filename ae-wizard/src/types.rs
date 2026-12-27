@@ -58,7 +58,7 @@ impl DatasetId {
     pub const fn summary(self) -> &'static str {
         match self {
             Self::FaAccuracy => {
-                "Miss-ratio curves & heatmaps across 11 Einsum + 21 PolyBench kernels vs Cachegrind & Dinero IV."
+                "Miss-ratio curves & heatmaps across 11 Einsum + 31 PolyBench kernels vs Cachegrind & Dinero IV."
             }
             Self::Associativity => {
                 "Smith incomplete-beta conversion for 2/4/8/12/16-way caches across S=1..512 sets vs hashed Dinero IV."

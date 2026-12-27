@@ -8,7 +8,7 @@ use ratatui::backend::TestBackend;
 use tempfile::TempDir;
 
 use super::app::{App, Screen};
-use super::demo;
+use super::{demo, home};
 use crate::config::default_parallel_config;
 use crate::datasets;
 use crate::db::StateDb;
@@ -100,26 +100,37 @@ fn the_first_screen_shows_the_time_and_starts_with_enter() {
 }
 
 #[test]
-fn a_selected_item_is_explained_without_another_screen() {
-    let Fixture { mut app, .. } = fixture(GraphicsMode::Auto);
+fn a_selected_row_shows_both_figures_and_then_the_numbers() {
+    let Fixture { mut app, .. } = fixture(GraphicsMode::Ascii);
     for row in 1..=app.report.as_ref().unwrap().items.len() {
         press(&mut app, &[KeyCode::Down]);
-        assert_eq!(app.home.row, row);
-        let explanation = app.selected_item().unwrap().explanation.clone();
-        for size in [(120, 36), (200, 50)] {
-            // The text is in one column, next to the list when the terminal is wide.
-            let column = if size.0 >= 150 { 82 } else { 0 };
-            let text: String = screen(&mut app, size)
-                .lines()
-                .map(|l| l.chars().skip(column).collect::<String>() + "\n")
-                .collect();
-            assert!(flat(&text).contains(&flat(&explanation)), "{size:?}\n{text}");
+        assert_eq!((app.screen, app.home.row), (Screen::Home, row));
+        let item = app.selected_item().unwrap().clone();
+        for size in [(80, 24), (120, 36), (200, 50)] {
+            let text = screen(&mut app, size);
+            if let Some(figure) = item.figures.first() {
+                for part in [figure.origin.as_str(), "This run", "Automatic check: "] {
+                    assert!(flat(&text).contains(part), "{part} at {size:?}\n{text}");
+                }
+                assert!(!text.contains("not readable"), "{size:?}\n{text}");
+            }
         }
+        press(&mut app, &vec![KeyCode::Right; item.figures.len()]);
+        let numbers: String =
+            screen(&mut app, (120, 36)).lines().map(|l| l.chars().skip(31).collect::<String>() + "\n").collect();
+        assert!(flat(&numbers).contains(&flat(&item.explanation)), "{numbers}");
     }
-    press(&mut app, &[KeyCode::Down, KeyCode::Enter]);
-    assert_eq!(app.screen, Screen::Detail);
+}
+
+#[test]
+fn the_full_screen_moves_through_the_items() {
+    let Fixture { mut app, .. } = fixture(GraphicsMode::Auto);
+    press(&mut app, &[KeyCode::Down, KeyCode::Enter, KeyCode::Up, KeyCode::Down]);
+    assert_eq!((app.screen, app.home.row), (Screen::Detail, 2));
+    let text = screen(&mut app, (120, 36));
+    assert!(text.contains("Figure 7 in the paper") && !text.contains("Figure 12"), "{text}");
     press(&mut app, &[KeyCode::Esc]);
-    assert_eq!(app.screen, Screen::Home);
+    assert_eq!((app.screen, app.home.row), (Screen::Home, 2));
 }
 
 #[test]
@@ -128,6 +139,8 @@ fn the_button_follows_the_saved_state() {
     complete(&app.db, DatasetId::FaAccuracy, RunMode::Quick);
     app.refresh_estimate();
     assert!(screen(&mut app, (80, 24)).contains("[ Continue ]"));
+    home::show_results(&mut app);
+    assert_eq!(app.home.row, 0);
 
     app.set_scope(Scope::Quick);
     for dataset in DatasetId::ALL {
@@ -141,6 +154,9 @@ fn the_button_follows_the_saved_state() {
     press(&mut app, &[KeyCode::Enter]);
     assert!(app.run.is_none());
     assert!(screen(&mut app, (80, 24)).contains("[ Run again ]"));
+    // Complete results open with the first figure.
+    home::show_results(&mut app);
+    assert_eq!(app.home.row, 1);
 }
 
 #[test]
@@ -216,9 +232,9 @@ fn a_click_selects_and_then_opens() {
             modifiers: KeyModifiers::NONE,
         }));
     }
-    click(&mut app, "Table 4");
+    click(&mut app, "NOT RUN     Table 4");
     assert_eq!((app.screen, app.selected_item().unwrap().name), (Screen::Home, "Table 4"));
-    click(&mut app, "Table 4");
+    click(&mut app, "NOT RUN     Table 4");
     assert_eq!(app.screen, Screen::Detail);
     click(&mut app, "q Quit");
     assert!(app.quit);
@@ -257,6 +273,26 @@ fn each_step_of_the_example_shows_its_explanation_table_and_curve() {
             ["Step 2", "explains the step", "* Prediction", "Cache size", "841", "LAST LINE"]
         {
             assert!(lines.contains(part), "{part} at {size:?}\n{pages}");
+        }
+    }
+}
+
+#[test]
+fn a_terminal_without_images_shows_charts_with_axes_and_all_panels() {
+    for mode in [GraphicsMode::Halfblocks, GraphicsMode::Braille, GraphicsMode::Ascii] {
+        let Fixture { mut app, .. } = fixture(mode);
+        press(&mut app, &[KeyCode::Down, KeyCode::Enter]);
+        for size in [(80, 24), (200, 50)] {
+            press(&mut app, &[KeyCode::Home]);
+            let mut pages = String::new();
+            for _ in 0..16 {
+                pages += &screen(&mut app, size);
+                press(&mut app, &[KeyCode::PageDown]);
+            }
+            for part in ["Prediction", "Cachegrind", "x: cache size (KiB)", "100", "batch matmul", "trmm"] {
+                assert!(pages.contains(part), "{part} in {mode} at {size:?}\n{pages}");
+            }
+            assert!(!pages.contains("Rough shape"), "{mode} at {size:?}\n{pages}");
         }
     }
 }

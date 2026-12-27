@@ -74,8 +74,8 @@ reported only as a cross-check of the Cachegrind numbers.
 | file | content |
 |---|---|
 | `figures/mrc-main.pdf` | miss-ratio curves, 2 × 8 panels at text width: the 11 Einsum kernels and the 5 triangular PolyBench kernels (cholesky, lu, gramschmidt, symm, trmm); prediction (line + fill), Cachegrind (dots), Dinero IV (diamonds) |
-| `figures/mrc-appendix.pdf` | the same for the other 16 PolyBench kernels (appendix) |
-| `figures/polybench-heatmap.pdf` | PolyBench (full text width): simulated and predicted miss ratio at 512 B, 8 KiB, 48 KiB, 128 KiB and averaged over all 53 sizes; cells tinted by the error. The four sizes are representative points at which no kernel of either suite sits on a moving cliff (`tables/size-errors.csv`); the moving-cliff errors are stated explicitly in the per-kernel tables below (max error and where it occurs) and in the paper's cliff section, not in the main figure |
+| `figures/mrc-appendix.pdf` | the same for the other 26 PolyBench kernels, 4 × 7 panels (appendix) |
+| `figures/polybench-heatmap.pdf` | PolyBench (full text width): simulated and predicted miss ratio at 512 B, 8 KiB, 48 KiB, 128 KiB and averaged over all 53 sizes; cells tinted by the error. At the four representative sizes, no kernel of either suite sits on a moving cliff, except `deriche` at 48 KiB (`tables/size-errors.csv`); the moving-cliff errors are stated explicitly in the per-kernel tables below (max error and where it occurs) and in the paper's cliff section, not in the main figure |
 | `figures/einsum-heatmap.pdf` | the same table for the Einsum kernels, single-column width (appendix) |
 | `figures/error-cdf.pdf` | distribution of the pointwise error over all Cachegrind points, per suite |
 
@@ -95,7 +95,7 @@ worst point with the simulated → predicted miss ratio there.
 {% endfor %}
 
 {% if packed %}
-## Layout: rows padded to lines vs packed (PolyBench, Cachegrind)
+## Layout: rows padded to lines vs packed ({{ packed | length }} PolyBench kernels, Cachegrind)
 
 The model treats rows as line-aligned; the main sweep simulates that layout
 (`--row-align 8`). The packed layout is the unpadded program (rows of 220

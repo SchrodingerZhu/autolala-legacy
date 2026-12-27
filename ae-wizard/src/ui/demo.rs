@@ -16,7 +16,7 @@ use super::app::{App, Screen, scroll_key};
 use super::widgets::{Hint, Hits, Scroll, cut, grid, hint, list, panel, paragraph};
 use crate::cancel::CancelHandle;
 use crate::demo::{available_demo_kernels, run_derivation_demo_cancellable};
-use crate::graphics::GraphicsEngine;
+use crate::graphics::{Axes, GraphicsEngine};
 use crate::types::{DerivationStage, DerivationWalkthrough};
 
 /// Associativity of the last step. 1 is a fully associative cache.
@@ -295,7 +295,8 @@ fn stage_lines(
 }
 
 fn draw_chart(graphics: &GraphicsEngine, buf: &mut Buffer, area: Rect, stage: &DerivationStage) {
-    graphics.render_curves(buf, area, "Cache size (KiB)", "Miss ratio", &stage.curve_series);
+    let axes = Axes::fit("Cache size (KiB)", "Miss ratio", &stage.curve_series);
+    graphics.render_curves(buf, area, &axes, &stage.curve_series, true);
 }
 
 #[cfg(test)]

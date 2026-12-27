@@ -1,33 +1,33 @@
 # AutoLALA Artifact Guide (ASPLOS '27)
 
 This artifact repeats the measurements of the paper with one command.
-It runs AutoLALA and the simulators, and compares each result with the paper.
-Then it writes a report that shows each table and figure of the paper next to the result of your run.
+It runs AutoLALA and the simulators, and draws the figures of the paper from the new data.
+You see each figure and table of the paper next to the result of your run, and you make the decision.
+The program also compares the numbers and gives each item a label. This label is only an automatic check.
 
 ## 1. What the artifact reproduces
 
-| Paper | Dataset | What is compared | Expected result |
+| Paper | Dataset | What is compared | Expected automatic check |
 | :--- | :--- | :--- | :--- |
-| Figure 6 | `fa-accuracy` | Miss-ratio curves of 16 kernels from the prediction, Cachegrind, and Dinero IV | REPRODUCED |
-| Figure 7 | `fa-accuracy` | Miss ratios of 21 PolyBench kernels at four cache sizes | REPRODUCED |
-| Figure 8 | `associativity` | Prediction and simulation of 1600 set-associative configurations | REPRODUCED |
-| Figure 9 | `parallel-hw` | Prediction and recorded memory accesses of 6 kernels with 2, 4, and 8 threads | REPRODUCED, or OTHER CPU |
+| Figure 6 | `fa-accuracy` | Miss-ratio curves of 16 kernels from the prediction, Cachegrind, and Dinero IV | AGREES |
+| Figure 7 | `fa-accuracy` | Miss ratios of 31 PolyBench kernels at four cache sizes | AGREES |
+| Figure 8 | `associativity` | Prediction and simulation of 2100 set-associative configurations | AGREES |
+| Figure 9 | `parallel-hw` | Prediction and recorded memory accesses of 6 kernels with 2, 4, and 8 threads | AGREES, or OTHER CPU |
 | Figure 10 | `cost` | Median time of each analysis stage | TIMING |
 | Figure 11 | `hwcounters` | Hardware counters, 4-way simulation, and 4-way prediction | AUTHOR DATA |
-| Figure 12 | `fa-accuracy` | Miss-ratio curves of the other 16 PolyBench kernels | REPRODUCED |
-| Figure 13 | `fa-accuracy` | Miss ratios of 11 Einsum kernels at four cache sizes | REPRODUCED |
+| Figure 12 | `fa-accuracy` | Miss-ratio curves of the other 26 PolyBench kernels | AGREES |
+| Figure 13 | `fa-accuracy` | Miss ratios of 11 Einsum kernels at four cache sizes | AGREES |
 | Table 3 | `cost` | Analysis times, next to the published times of PolyCache | TIMING |
-| Table 4 | `fa-accuracy` | Error of the prediction at 2240 points | REPRODUCED |
-| Table 5 | `associativity` | Error for each kernel and number of ways | REPRODUCED |
-| Author response | `fa-accuracy`, `cost` | Error and derivation time of ten more PolyBench kernels | REPRODUCED |
+| Table 4 | `fa-accuracy` | Error of the prediction at 2940 points | AGREES |
+| Table 5 | `associativity` | Error for each kernel and number of ways | AGREES |
 
 These limits apply:
 
 - Figures 1-5 and 14 and Tables 1 and 2 show definitions, examples, and derivations. The artifact does not measure them.
 - The artifact does not run PolyCache. Table 3 uses the times that the PolyCache authors published.
-- Figure 10 and Table 3 use the PolyBench kernels on all threads of your computer. The artifact does not repeat the other kernel families and the runs with one thread.
+- Figure 10 and Table 3 use the 21 PolyBench kernels that have symbolic loop bounds, on all threads of your computer. The artifact does not repeat the other kernel families and the runs with one thread.
 - The hardware counters of Figure 11 need an Arm Cortex-X925 processor. On other computers, the report shows the counters that the authors measured. The simulations and predictions are always from your run.
-- Figure 11 in the paper shows 18 programs that were compiled from the PolyBench C sources. The artifact uses the 32 kernels of the accuracy study and keeps the kernels with 600,000 refills or more. Thus the two figures do not contain the same programs. The report compares your run with the authors' data for the same kernels.
+- Figure 11 in the paper shows 18 programs that were compiled from the PolyBench C sources. The artifact measures 32 kernels and keeps the kernels with 600,000 refills or more. Thus the two figures do not contain the same programs. The report shows your run next to the authors' data for the same kernels, and it also shows the figure of the paper.
 
 ## 2. Requirements
 
@@ -104,15 +104,54 @@ podman run --rm -v "$PWD/ae-work:/work" autolala-ae run
 
 ## 4. Results
 
+### On the screen
+
+Select a table or figure with the Up and Down keys. The figure of the paper and the figure of your run are next to the list, with a question that tells you what to compare.
+
+| Key | Function |
+| :--- | :--- |
+| Left, Right | Change between the figures and the numbers |
+| Enter | Use the full screen. Esc goes back. |
+| b | Open the report in the browser |
+
+The method to show figures is different for each type of terminal:
+
+- Kitty, Ghostty, foot, WezTerm and iTerm2 show the pictures.
+- In all other terminals, the program draws the figures as charts from the values of the paper and of your run. Figures that contain numbers become tables. PgDn shows the next charts.
+- A terminal without Unicode or without colors gets the same charts in ASCII characters.
+
+For the pictures in full quality, use the report. To select a different method, use the option `--graphics`, for example `--graphics ascii`, or press `o`.
+
+### In the report
+
 Open `ae-work/report/index.html` in a browser. The file `ae-work/report/report.md` has the same content as text.
-The program writes the report again after each dataset, so you can read it during the run.
+The program writes the report again after each dataset. You can read it during the run.
 To read it on a different computer, copy the full directory `ae-work/report`.
 
-The first table of the report gives one result for each table and figure:
+Each section of the report starts with the figure of the paper and the figure of your run. Click a figure to see it in its full size.
+The numbers follow below the figures. In each table, the value from your run is above the value from the paper.
 
-| Result | Meaning |
+After the quick check, the figures of your run contain only a part of the kernels and cache sizes. Compare the parts with the same name. The column "Coverage" shows how much of the full data is complete.
+
+### Check the data
+
+You can follow each figure back to the output of the programs. The end of each section gives these files:
+
+- The values of your run, and the values of the paper.
+- The predictions of AutoLALA and the results of the simulators, for each kernel.
+- `commands.log`, which contains each command of the run. To check a value, run its command again in a shell and compare the output.
+- The script that draws the figure from the values.
+
+A prediction that you make again goes to a file with the extension `.json.tmp`, next to the prediction of the run (`.json`).
+Only two of its values can be different: the analysis time, and the first miss ratio if the first two cache sizes (`turning_points`) are 0. The figures and tables do not use a cache of size 0.
+
+The links to the output of the programs work only when the report is in `ae-work`.
+
+### Automatic check
+
+| Label | Meaning |
 | :--- | :--- |
-| REPRODUCED | The values from your run agree with the paper. |
+| AGREES | The numbers of your run agree with the paper. |
 | DIFFERS | One or more values are not in the tolerance. The report shows these values in red. |
 | OTHER CPU | This is not a failure. Your processor is not the processor of the paper, and only the values that depend on the processor are different. |
 | TIMING | The values are times. Times depend on the computer, so the report does not judge them. Compare the order of magnitude. |
@@ -120,17 +159,12 @@ The first table of the report gives one result for each table and figure:
 | INCOMPLETE | Some outputs are missing. Start the program again to complete them. |
 | NOT RUN | There is no output for this item. |
 
-After a full run, we expect 9 items with REPRODUCED, 2 with TIMING, and 1 with AUTHOR DATA. If your processor is not the processor of the paper, Figure 9 can show OTHER CPU.
-
-Below this table, the report has a section for each item. The section explains the item and shows the values and figures of the paper and of your run.
-In each table, the value from your run is above the value from the paper.
+After a full run, we expect 8 items with AGREES, 2 with TIMING, and 1 with AUTHOR DATA. If your processor is not the processor of the paper, Figure 9 can show OTHER CPU.
 
 The tolerance is 0.05 percentage points for miss ratios and errors, 0.4 for Figure 9, and 1.0 for hardware counters.
 The simulations always give the same miss ratios. In Figure 9, the order of the accesses of different threads changes between runs, so small differences are normal.
 The paper used an AMD Ryzen AI MAX+ 395 for Figure 9. The order of the accesses also depends on the processor, so the error of the prediction can be larger on your computer. The report then shows OTHER CPU. The inputs of the prediction do not depend on the processor, so the report compares them on each computer.
 The prediction of Figure 9 assumes that all threads progress at the same speed. If a processor has fast and slow cores, the program uses only cores of the same speed. If there are too few of them, it shows a warning.
-
-After the quick check, the report compares the kernels and cache sizes of the quick check with the same data in the paper. The column "Coverage" shows how much of the full data is complete.
 
 ## 5. Options
 
@@ -157,7 +191,7 @@ podman run --rm -it -v "$PWD/ae-work:/work" autolala-ae bash
 | `autolala-ae run fa-accuracy --reset` | Discard the results of one dataset and run it again. |
 | `autolala-ae --jobs 4 run` | Run 4 simulations at the same time. The default depends on the processor and the memory. |
 | `autolala-ae --work-dir DIR run` | Write the results to the directory `DIR`, for example on a larger disk. Use the same option with each command. For the container, change the directory after `-v` instead. |
-| `autolala-ae report` | Compare the results on the disk with the paper. This command does not run a dataset. |
+| `autolala-ae report` | Write the report again from the results on the disk. This command does not run a dataset. |
 | `autolala-ae report --details` | Also print each value. |
 | `autolala-ae env` | Show the computer, the tools, and the settings. |
 | `autolala-ae demo` | Show each step of the analysis for one small kernel. |
@@ -182,7 +216,7 @@ A saved key is in the file `ae-work/state.sqlite`. Do not give this file to othe
 To measure the counters for Figure 11, use a computer with an Arm Cortex-X925 processor, such as the NVIDIA GB10.
 Use Nix and not the container. The program finds the processor and uses `perf`.
 The value in `/proc/sys/kernel/perf_event_paranoid` must be 2 or less.
-Then the expected result of Figure 11 is REPRODUCED.
+Then the expected label of Figure 11 is AGREES.
 
 ## 6. Problems
 
@@ -195,7 +229,7 @@ Then the expected result of Figure 11 is REPRODUCED.
 | Some items failed, or the result is INCOMPLETE | Start the same command again. The program repeats only the failed items. |
 | Figure 9 shows DIFFERS | Stop all other programs. Then run `autolala-ae --mode full run parallel-hw --reset` (section 5). |
 | `Cannot start new unlicensed Symbolica instance` | A different process on this computer uses Symbolica. Stop it, and start the same command again. |
-| Figures on the screen are not clear | Open the report in a browser. |
+| Figures on the screen are not clear | Press b, or open the report in a browser. |
 | A tool is missing | Run `autolala-ae env` (section 5). It shows the tools that the program found. Only `perf` is optional. |
 
 To start again from the beginning, delete the directory `ae-work`.
