@@ -235,3 +235,7 @@ Then the expected label of Figure 11 is AGREES.
 To start again from the beginning, delete the directory `ae-work`.
 
 To remove the artifact, delete the clone. Then remove the programs with `nix-collect-garbage`, which deletes all Nix packages that are not in use, or remove the image with `podman rmi autolala-ae`.
+
+## 7. License
+
+AutoLALA is available under the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option.

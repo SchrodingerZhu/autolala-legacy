@@ -21,6 +21,8 @@ let
   assetFileset = lib.fileset.difference
     (lib.fileset.unions [
       (repoRoot + "/README.md")
+      (repoRoot + "/LICENSE-MIT")
+      (repoRoot + "/LICENSE-APACHE")
       (repoRoot + "/analyzer/misc")
       (repoRoot + "/new-data")
     ])

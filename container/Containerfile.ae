@@ -34,7 +34,7 @@ WORKDIR /src
 # Copy flake, Rust workspace, scripts, and clean reference assets explicitly so
 # generated local traces/databases (e.g. new-data/parallel-hw/traces) never
 # enter the build context of the container image.
-COPY flake.nix flake.lock Cargo.toml Cargo.lock rust-toolchain README.md /src/
+COPY flake.nix flake.lock Cargo.toml Cargo.lock rust-toolchain README.md LICENSE-MIT LICENSE-APACHE /src/
 COPY .cargo /src/.cargo
 COPY nix /src/nix
 COPY container/entrypoint-ae.sh /src/container/entrypoint-ae.sh

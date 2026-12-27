@@ -2,6 +2,7 @@
 name = "ae-wizard"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 description = "Interactive Artifact Evaluation wizard, checkpointed pipeline runner, and derivation demo for AutoLALA (ASPLOS '27)"
 
 [[bin]]

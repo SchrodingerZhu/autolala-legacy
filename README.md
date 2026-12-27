@@ -173,3 +173,9 @@ mkdir -p ~/.local/lib/mlir-c-shim && cd ~/.local/lib/mlir-c-shim
   echo save; echo end; } | ar -M
 export RUSTFLAGS="$RUSTFLAGS -L native=$HOME/.local/lib/mlir-c-shim"
 ```
+
+## License
+
+AutoLALA is available under the [MIT License](LICENSE-MIT) or the
+[Apache License, Version 2.0](LICENSE-APACHE), at your option
+(`MIT OR Apache-2.0`).

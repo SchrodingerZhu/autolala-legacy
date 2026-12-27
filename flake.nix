@@ -301,6 +301,7 @@
 
             meta = {
               description = "AutoLALA symbolic cache analysis suite and ASPLOS '27 AE wizard binaries";
+              license = with lib.licenses; [ mit asl20 ];
               mainProgram = "autolala-ae";
             };
           };
@@ -318,6 +319,7 @@
             '';
             meta = {
               description = "AutoLALA ASPLOS '27 Artifact Evaluation interactive wizard & CLI";
+              license = with lib.licenses; [ mit asl20 ];
               mainProgram = "autolala-ae";
             };
           };
