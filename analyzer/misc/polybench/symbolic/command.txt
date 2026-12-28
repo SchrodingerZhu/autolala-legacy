@@ -1,19 +1,29 @@
+2mm 256 256 256 256
 3mm 256 256 256 256
+adi 256
 atax 256 256
 bicg 256 256
 cholesky 256
 convolution 256 0
 correlation 256 256
 covariance 256 256
+deriche 256 256
 doitgen 256 256 256
+durbin 256
+fdtd-2d 256 256
 floyd_warshall 256
 gemm 256 256 256
 gemver 256
 gesummv 256
 gramschmidt 256 256
+heat-3d 256
+jacobi-1d 256
+jacobi-2d 256
 lu 256
+ludcmp 256
 mvt 256
-seidel-2d 100 256
+nussinov 256
+seidel-2d 256
 symm 256 256
 syr2k 256 256
 syrk 256 256

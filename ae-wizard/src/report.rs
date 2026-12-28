@@ -1692,7 +1692,7 @@ const MIN_REFILLS: f64 = 600_000.0;
 
 fn figure_11(env: &EnvInfo) -> Item {
     let (name, title) = ("Figure 11", "Hardware counters, simulation and prediction");
-    let explanation = "L1D refill ratio of a Cortex-X925 core (64 KiB, 4 ways) next to a 4-way simulation with the set index of the hardware and the 4-way prediction. The figure in the paper shows 18 programs that were compiled from the PolyBench C sources. This artifact measures 32 kernels and keeps those with at least 600,000 refills, so the two figures do not contain the same programs. The first figure and the table compare this run with the authors' data for the same kernels. On a computer without a Cortex-X925, the hardware values in the figure of this run are also from the authors.";
+    let explanation = "L1D refill ratio of a Cortex-X925 core (64 KiB, 4 ways) next to a 4-way simulation with the set index of the hardware and the 4-way prediction. The figure in the paper shows 18 programs that were compiled from the PolyBench C sources. This artifact measures 42 kernels and keeps those with at least 600,000 refills, so the two figures do not contain the same programs. The first figure and the table compare this run with the authors' data for the same kernels. On a computer without a Cortex-X925, the hardware values in the figure of this run are also from the authors.";
     let loaded = first_with_output([RunMode::Full, RunMode::Quick], |mode| {
         let path = dataset_work_dir(env, mode, DatasetId::HwCounters)
             .join("results")
@@ -1875,7 +1875,7 @@ mod tests {
         );
         let item = figure_11(&env);
         assert_eq!(item.status, Status::AuthorData);
-        assert_eq!(item.tables[0].rows.len(), 18);
+        assert_eq!(item.tables[0].rows.len(), 26);
         assert!(item.tables[0].rows.iter().all(|r| r.cells[0].measured.is_none()));
     }
 
@@ -1886,7 +1886,7 @@ mod tests {
             .filter(|p| p.suite == "einsum" && p.simulator == "cachegrind" && p.cache_bytes >= 1024)
             .map(AccuracyPoint::error_pp)
             .collect();
-        assert!((percentile_90(&errors).unwrap() - 0.2665).abs() < 1e-4);
-        assert!((median(&errors).unwrap() - 0.0002).abs() < 1e-4);
+        assert!((percentile_90(&errors).unwrap() - 0.0943).abs() < 1e-4);
+        assert!((median(&errors).unwrap() - 0.0001).abs() < 1e-4);
     }
 }

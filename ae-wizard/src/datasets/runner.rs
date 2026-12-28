@@ -181,13 +181,12 @@ impl<'a> RunContext<'a> {
     }
 }
 
-/// How the analyzer counts the reuse windows. `--approximation-method=scale` depends on how a set
-/// is split, so the two paths can give slightly different curves.
+/// How the analyzer counts the reuse windows. Both paths give the same curve.
 #[derive(Debug, Clone, Copy)]
 enum DerivationPath {
-    /// The path behind the accuracy results of the paper.
+    /// One thread.
     Serial,
-    /// All hardware threads, for derivation times.
+    /// All hardware threads.
     Parallel,
 }
 
@@ -348,7 +347,7 @@ impl<'a> RunContext<'a> {
             .arg(&tmp)
             .args(["barvinok", &format!("--block-size={ELEMENTS_PER_BLOCK}")])
             .args(lower_bounds.iter().map(|b| format!("--symbol-lowerbound={b}")))
-            .args(["--barvinok-arg=--approximation-method=scale", "--infinite-repeat"]);
+            .arg("--infinite-repeat");
         let seconds = self.run_symbolica(&mut cmd, label)?;
         fs::rename(&tmp, out).with_context(|| format!("failed to write {}", out.display()))?;
         Ok(seconds)

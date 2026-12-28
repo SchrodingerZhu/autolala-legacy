@@ -14,6 +14,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::cancel::{CancelHandle, cancel_on_signals};
 use crate::cli::{EXIT_STOPPED, count, delete_results, plain, print, print_error, shorten, wrap};
+use crate::config::with_license;
 use crate::db::StateDb;
 use crate::env::{check_tools, run_warnings};
 use crate::report::{Report, Status, Table, cell_text};
@@ -37,7 +38,13 @@ pub fn approximate_duration(seconds: f64) -> String {
     }
 }
 
-fn plan_text(env: &EnvInfo, cfg: &ParallelConfig, estimate: &Estimate, scope: Scope) -> String {
+fn plan_text(
+    env: &EnvInfo,
+    cfg: &ParallelConfig,
+    estimate: &Estimate,
+    licensed: Option<&Estimate>,
+    scope: Scope,
+) -> String {
     let mut out = String::from("AutoLALA artifact: run the experiments and compare them with the paper\n\n");
     let machine = format!("{} ({} hardware threads)", env.cpu_model, env.logical_cores);
     let _ = writeln!(out, "Machine  {machine}");
@@ -68,6 +75,13 @@ fn plan_text(env: &EnvInfo, cfg: &ParallelConfig, estimate: &Estimate, scope: Sc
         );
     }
     out.push('\n');
+    if let Some(licensed) = licensed.filter(|e| e.remaining_seconds() > 0.0) {
+        let time = approximate_duration(licensed.remaining_seconds());
+        let text = format!(
+            "With a free Symbolica license (optional), the run needs about {time}. To request or enter a key, stop the run and use `autolala-ae license`."
+        );
+        let _ = writeln!(out, "{}\n", wrap(&text, "", ""));
+    }
     let open: Vec<Step> =
         estimate.steps.iter().filter(|s| s.done_items < s.total_items).map(|s| s.step).collect();
     for warning in run_warnings(env, cfg, &open) {
@@ -272,7 +286,11 @@ pub fn run(
     let estimate = |estimator: &Estimator| estimator.estimate(&steps, env, cfg, &db);
     let estimator = Estimator::default();
     let first_estimate = estimate(&estimator)?;
-    print(&plan_text(env, cfg, &first_estimate, scope))?;
+    let licensed = (!env.symbolica_licensed)
+        .then(|| with_license(env, cfg))
+        .map(|(env, cfg)| estimator.estimate(&steps, &env, &cfg, &db))
+        .transpose()?;
+    print(&plan_text(env, cfg, &first_estimate, licensed.as_ref(), scope))?;
 
     let cancel = CancelHandle::new();
     cancel_on_signals(&cancel)?;

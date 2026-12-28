@@ -653,8 +653,7 @@ fn license_status(
 ) -> Result<String> {
     let steps = session::plan(Scope::Everything, &DatasetId::ALL);
     let nothing_done = StateDb::open_in_memory()?;
-    let licensed = EnvInfo { symbolica_licensed: true, ..env_info.clone() };
-    let jobs = crate::config::default_parallel_config(&licensed).analyzer_jobs;
+    let jobs = crate::config::with_license(env_info, cfg).1.analyzer_jobs;
     let time = |analyzer_jobs| -> Result<String> {
         let cfg = ParallelConfig { analyzer_jobs, ..cfg.clone() };
         let estimate = Estimator::default().estimate(&steps, env_info, &cfg, &nothing_done)?;

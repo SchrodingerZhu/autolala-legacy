@@ -126,6 +126,8 @@ pub struct App {
     pub html: Option<PathBuf>,
     /// All steps in both modes.
     pub estimate: Estimate,
+    /// The same with a Symbolica license, if there is none.
+    pub licensed_estimate: Option<Estimate>,
     estimator: Estimator,
     pub run: Option<Run>,
     pub children: Children,
@@ -185,6 +187,7 @@ impl App {
             report: None,
             html,
             estimate: Estimate::default(),
+            licensed_estimate: None,
             estimator: Estimator::default(),
             run: None,
             children: Children::default(),
@@ -325,6 +328,9 @@ impl App {
             Ok(estimate) => self.estimate = estimate,
             Err(err) => self.say(format!("The state of the earlier runs is not readable: {err:#}")),
         }
+        self.licensed_estimate = (!self.env.symbolica_licensed)
+            .then(|| config::with_license(&self.env, &self.cfg))
+            .and_then(|(env, cfg)| self.estimator.estimate(&steps, &env, &cfg, &self.db).ok());
     }
 
     /// Expected seconds until the active run ends. They decrease between two finished items, but
@@ -604,6 +610,7 @@ impl App {
             KeyCode::Char('?') => self.open(Screen::Help),
             KeyCode::Char('o') => self.open(Screen::Options),
             KeyCode::Char('d') => self.open(Screen::Demo),
+            KeyCode::Char('l') if self.screen != Screen::License => license::open(self),
             KeyCode::Char('b') => self.open_report(),
             code => match self.screen {
                 Screen::Home => home::on_key(self, code),
@@ -792,6 +799,7 @@ All screens
   b              Open the report with all figures in the browser
   o              Options. A normal run does not need them.
   d              Derivation example: the analysis of one small program, step by step
+  l              Symbolica license (optional): request a key or enter a key
   Esc            Go back
   ?              This help
   q, Ctrl+C      Quit. A run is saved, and the next start can continue it.

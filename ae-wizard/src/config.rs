@@ -23,6 +23,13 @@ fn usable_cores(env: &EnvInfo) -> usize {
     env.physical_cores.min(usable_threads(env)).max(1)
 }
 
+/// `env` and `cfg` as a Symbolica license would change them.
+pub fn with_license(env: &EnvInfo, cfg: &ParallelConfig) -> (EnvInfo, ParallelConfig) {
+    let env = EnvInfo { symbolica_licensed: true, ..env.clone() };
+    let analyzer_jobs = default_parallel_config(&env).analyzer_jobs;
+    (env, ParallelConfig { analyzer_jobs, ..cfg.clone() })
+}
+
 pub fn default_parallel_config(env: &EnvInfo) -> ParallelConfig {
     let by_memory = usize::try_from(env.total_ram_mb / MB_PER_SIMULATION).unwrap_or(usize::MAX);
     let sim_jobs = usable_threads(env).min(by_memory).clamp(1, MAX_SIM_JOBS);

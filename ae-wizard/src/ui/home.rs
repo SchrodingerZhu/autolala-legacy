@@ -159,6 +159,13 @@ fn machine_text(app: &App) -> String {
     format!("Machine: {} ({} hardware threads)", app.env.cpu_model, app.env.logical_cores)
 }
 
+/// What a Symbolica license changes, if there is none.
+fn license_text(app: &App) -> Option<String> {
+    let licensed = app.licensed_estimate.as_ref()?.only(&app.selected_steps());
+    let time = approximate_duration(licensed.remaining_seconds());
+    Some(format!("With a free Symbolica license (optional): about {time}. Press l."))
+}
+
 fn idle_summary(app: &App, width: usize) -> Summary {
     let mut above = Vec::new();
     if let Some(report) = app.report.as_ref().filter(|_| has_results(app)) {
@@ -180,6 +187,7 @@ fn idle_summary(app: &App, width: usize) -> Summary {
     let beside = match action(app) {
         Action::Start => {
             above.extend(paragraph(&format!("Time: {}.", time_text(app)), width));
+            above.extend(license_text(app).iter().flat_map(|text| paragraph(text, width)));
             "Press Enter to start.".to_string()
         }
         Action::Continue => format!(
@@ -263,6 +271,7 @@ pub fn draw(app: &mut App, frame: &mut Frame, area: Rect, hits: &mut Hits) -> Ve
     }
     hints.extend([
         hint("o", "Options", KeyCode::Char('o')),
+        hint("l", "License", KeyCode::Char('l')),
         hint("d", "Example", KeyCode::Char('d')),
     ]);
     hints

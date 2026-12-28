@@ -104,10 +104,8 @@ dinero_sizes() {
 }
 
 # --- Analyzer flags (identical to the paper's fully associative derivation) --
-ANALYZER_FLAGS=(barvinok --block-size="$ELEMENTS_PER_BLOCK"
-                --barvinok-arg=--approximation-method=scale --infinite-repeat)
-# The method `scale` depends on how the analyzer splits the sets. The data of the paper comes from
-# the serial path, so the parallel path would give slightly different curves.
+ANALYZER_FLAGS=(barvinok --block-size="$ELEMENTS_PER_BLOCK" --infinite-repeat)
+# Count the reuse windows on one thread, so that the derivation times are one-thread times.
 export ANALYZER_SERIAL_RELATION=1
 
 # --- Output layout -----------------------------------------------------------

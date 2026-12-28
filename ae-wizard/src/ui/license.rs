@@ -66,12 +66,19 @@ struct Form {
 /// Settings after a change, or only a text, with the text for the user.
 type Outcome = Result<(Option<Box<(EnvInfo, ParallelConfig)>>, String), String>;
 
-#[derive(Default)]
 pub struct License {
+    /// Screen that Esc goes back to.
+    from: Screen,
     row: usize,
     form: Option<Form>,
     job: Option<Receiver<Outcome>>,
     notice: String,
+}
+
+impl Default for License {
+    fn default() -> Self {
+        Self { from: Screen::Home, row: 0, form: None, job: None, notice: String::new() }
+    }
 }
 
 impl License {
@@ -103,6 +110,16 @@ fn actions(app: &App) -> Vec<Action> {
     actions
 }
 
+pub fn open(app: &mut App) {
+    if app.run.is_some() || app.demo.is_running() {
+        app.say("A derivation can be active. It must end before you can change the license.");
+        return;
+    }
+    app.license.reset();
+    app.license.from = app.screen;
+    app.open(Screen::License);
+}
+
 /// Return whether the screen used the key.
 pub fn on_key(app: &mut App, code: KeyCode) -> bool {
     let choices = actions(app);
@@ -116,7 +133,10 @@ pub fn on_key(app: &mut App, code: KeyCode) -> bool {
         KeyCode::Up | KeyCode::BackTab => license.row = license.row.saturating_sub(1),
         KeyCode::Down | KeyCode::Tab => license.row = (license.row + 1).min(rows - 1),
         KeyCode::Esc if license.form.is_some() => license.reset(),
-        KeyCode::Esc => app.open(Screen::Options),
+        KeyCode::Esc => {
+            let from = license.from;
+            app.open(from);
+        }
         KeyCode::Enter => match &license.form {
             Some(form) if license.row < form.values.len() => license.row += 1,
             Some(_) => submit(app),
@@ -228,6 +248,10 @@ pub fn draw(app: &mut App, frame: &mut Frame, area: Rect, hits: &mut Hits) -> Ve
     let license = &app.license;
     let (title, intro) = match &license.form {
         Some(form) => (form.action.label(), form.action.note()),
+        None if app.env.symbolica_licensed => (
+            "Symbolica license (optional)",
+            "A license is active. Several derivations can run at the same time.",
+        ),
         None => (
             "Symbolica license (optional)",
             "You do not need a license to reproduce the results. A license only allows several derivations at the same time.",

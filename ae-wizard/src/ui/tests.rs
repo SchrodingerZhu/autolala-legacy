@@ -100,6 +100,28 @@ fn the_first_screen_shows_the_time_and_starts_with_enter() {
 }
 
 #[test]
+fn the_first_screen_offers_a_license_if_there_is_none() {
+    let Fixture { mut app, .. } = fixture(GraphicsMode::Auto);
+    const OFFER: &str = "With a free Symbolica license (optional): about";
+    for size in [(60, 20), (80, 24), (120, 36), (200, 50)] {
+        let text = flat(&screen(&mut app, size));
+        assert!(text.contains(OFFER) && text.contains("Press l."), "{size:?}\n{text}");
+    }
+    assert!(screen(&mut app, (80, 24)).contains("l License"));
+    press(&mut app, &[KeyCode::Char('l')]);
+    assert_eq!(app.screen, Screen::License);
+    assert!(screen(&mut app, (80, 24)).contains("Request a free key for non-commercial use"));
+    press(&mut app, &[KeyCode::Esc]);
+    assert_eq!(app.screen, Screen::Home);
+
+    let env = EnvInfo { symbolica_licensed: true, ..app.env.clone() };
+    app.set_license(env, app.saved_settings().clone());
+    assert!(!flat(&screen(&mut app, (80, 24))).contains(OFFER));
+    press(&mut app, &[KeyCode::Char('l')]);
+    assert!(screen(&mut app, (80, 24)).contains("A license is active."));
+}
+
+#[test]
 fn a_selected_row_shows_both_figures_and_then_the_numbers() {
     let Fixture { mut app, .. } = fixture(GraphicsMode::Ascii);
     for row in 1..=app.report.as_ref().unwrap().items.len() {

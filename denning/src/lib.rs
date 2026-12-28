@@ -19,6 +19,19 @@ pub struct MissRatioCurve {
     turning_points: Box<[f64]>,
 }
 
+/// Remove the rounding error of a working-set size that is a whole number of blocks.
+///
+/// Such a working set fits a cache of exactly that size. Without this step, a sum
+/// like `1.0000000000000002` misses in a cache of one block.
+fn snap_to_whole_blocks(blocks: f64) -> f64 {
+    let whole = blocks.round();
+    if (blocks - whole).abs() <= whole * 1e-9 {
+        whole
+    } else {
+        blocks
+    }
+}
+
 impl MissRatioCurve {
     /// Smith's set-associativity conversion, assuming a uniform set mapping
     /// (see the simulator's `--hash` mode): a reuse of distance `r` hits an
@@ -150,8 +163,8 @@ impl MissRatioCurve {
         let mut turning_points = vec![0.0; miss_ratio.len()];
         let mut prev = 0.0;
         for (i, iter) in turning_points.iter_mut().enumerate().skip(1) {
-            *iter = prev + miss_ratio[i - 1] * (ri_dist[i].0 - ri_dist[i - 1].0) as f64;
-            prev = *iter;
+            prev += miss_ratio[i - 1] * (ri_dist[i].0 - ri_dist[i - 1].0) as f64;
+            *iter = snap_to_whole_blocks(prev);
         }
         let miss_ratio = miss_ratio.into_boxed_slice();
         let turning_points = turning_points.into_boxed_slice();
@@ -308,6 +321,14 @@ mod tests {
             );
             previous = observed;
         }
+    }
+
+    #[test]
+    fn a_whole_working_set_fits_a_cache_of_the_same_size() {
+        // The working set is 1 + 0.9 + 0.7 + 0.4 = 3 blocks.
+        let curve = MissRatioCurve::new(&[(0, 0.0), (1, 0.1), (2, 0.2), (3, 0.3), (4, 0.4)]);
+        assert_eq!(curve.turning_points().last(), Some(&3.0));
+        assert!(curve.miss_ratio_at(3.0) < 1e-9);
     }
 
     #[test]

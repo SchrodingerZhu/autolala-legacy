@@ -6,6 +6,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::Line;
 
 use super::app::{App, Question, Screen};
+use super::license;
 use super::widgets::{Hint, Hits, Scroll, cut, hint, list, mode_name, panel, paragraph};
 use crate::env::format_env_report;
 use crate::session::{self, Scope};
@@ -200,16 +201,7 @@ pub fn on_key(app: &mut App, code: KeyCode) {
                 app.ask(Question::Delete(dataset));
             }
         }
-        (KeyCode::Enter, Row::License) => {
-            if app.run.is_some() || app.demo.is_running() {
-                app.say(
-                    "A derivation can be active. It must end before you can change the license.",
-                );
-            } else {
-                app.license.reset();
-                app.open(Screen::License);
-            }
-        }
+        (KeyCode::Enter, Row::License) => license::open(app),
         (KeyCode::Left, _) => change(app, row, false),
         (KeyCode::Right, _) => change(app, row, true),
         _ => app.options.scroll.on_key(code),

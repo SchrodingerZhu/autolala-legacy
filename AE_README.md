@@ -25,9 +25,9 @@ These limits apply:
 
 - Figures 1-5 and 14 and Tables 1 and 2 show definitions, examples, and derivations. The artifact does not measure them.
 - The artifact does not run PolyCache. Table 3 uses the times that the PolyCache authors published.
-- Figure 10 and Table 3 use the 21 PolyBench kernels that have symbolic loop bounds, on all threads of your computer. The artifact does not repeat the other kernel families and the runs with one thread.
+- Figure 10 and Table 3 use the 31 PolyBench kernels with symbolic loop bounds, on all threads of your computer. The artifact does not repeat the other kernel families and the runs with one thread.
 - The hardware counters of Figure 11 need an Arm Cortex-X925 processor. On other computers, the report shows the counters that the authors measured. The simulations and predictions are always from your run.
-- Figure 11 in the paper shows 18 programs that were compiled from the PolyBench C sources. The artifact measures 32 kernels and keeps the kernels with 600,000 refills or more. Thus the two figures do not contain the same programs. The report shows your run next to the authors' data for the same kernels, and it also shows the figure of the paper.
+- Figure 11 in the paper shows 18 programs that were compiled from the PolyBench C sources. The artifact measures 42 kernels and keeps the kernels with 600,000 refills or more. Thus the two figures do not contain the same programs. The report shows your run next to the authors' data for the same kernels, and it also shows the figure of the paper.
 
 ## 2. Requirements
 
@@ -206,7 +206,7 @@ Without a license, Symbolica permits only one process at a time on a computer, a
 With a license, the artifact runs more than one analysis at the same time.
 
 If you have a license key, set the variable `SYMBOLICA_LICENSE` before you start the program. For the container, also add `-e SYMBOLICA_LICENSE` after `podman run`.
-You can also use `autolala-ae license` to save a key or to ask Symbolica for a free key.
+You can also press the key `l` on the first screen, or use `autolala-ae license`, to save a key or to ask Symbolica for a free key.
 
 A request for a key sends your name and email address to symbolica.io. The program sends it only if you tell it to.
 A saved key is in the file `ae-work/state.sqlite`. Do not give this file to other persons.

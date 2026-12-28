@@ -5,7 +5,7 @@ All times below were measured on one machine: **{{ machine }}**.
 
 ## Derivation (model construction), {{ derive_stats.n }} kernels
 
-Wall time of `analyzer barvinok --block-size=8 --approximation-method=scale --infinite-repeat`
+Wall time of `analyzer barvinok --block-size=8 --infinite-repeat`
 (`../predictions/timing.csv`): total {{ "%.0f" | format(derive_stats.total) }} s, mean {{ "%.1f" | format(derive_stats.mean) }} s,
 median {{ "%.1f" | format(derive_stats.median) }} s, max {{ "%.0f" | format(derive_stats.max) }} s; {{ derive_stats.within_50 }} of {{ derive_stats.n }} kernels finish within 50 s.
 

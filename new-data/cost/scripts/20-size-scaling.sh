@@ -65,7 +65,7 @@ for kernel in gemm; do   # sym_jacobi-2d is the time-stepped stencil, not the si
   done
   t0=$(now); "$ANALYZER" -i "$REPO_DIR/analyzer/misc/polybench/symbolic/sym_$kernel.mlir" --json \
     -o "$COST_OUT/build/sym_$kernel.json" barvinok --block-size="$ELEMENTS_PER_BLOCK" "${bounds[@]}" \
-    --barvinok-arg=--approximation-method=scale --infinite-repeat > /dev/null 2>&1; t1=$(now)
+    --infinite-repeat > /dev/null 2>&1; t1=$(now)
   echo "$kernel,$(elapsed "$t0" "$t1")" | tee -a "$sym"
 done
 echo "[size-scaling] wrote $csv"

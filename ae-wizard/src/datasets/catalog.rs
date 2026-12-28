@@ -65,32 +65,6 @@ pub const POLYBENCH_KERNELS: &[&str] = &[
     "trmm",
 ];
 
-/// PolyBench kernels with symbolic loop bounds in `analyzer/misc/polybench/symbolic`. The
-/// derivation times and the hardware counters use these kernels.
-pub const SYMBOLIC_POLYBENCH_KERNELS: &[&str] = &[
-    "3mm",
-    "atax",
-    "bicg",
-    "cholesky",
-    "convolution",
-    "correlation",
-    "covariance",
-    "doitgen",
-    "floyd_warshall",
-    "gemm",
-    "gemver",
-    "gesummv",
-    "gramschmidt",
-    "lu",
-    "mvt",
-    "seidel-2d",
-    "symm",
-    "syr2k",
-    "syrk",
-    "trisolve",
-    "trmm",
-];
-
 /// Symbolic PolyBench kernels whose derivation is timed in quick mode.
 pub const QUICK_SYMBOLIC_KERNELS: &[&str] = &["atax", "gemm"];
 
@@ -228,7 +202,7 @@ pub fn kernels_for(dataset: DatasetId, mode: RunMode) -> Vec<(String, String)> {
                 .iter()
                 .map(|(s, k)| ((*s).to_string(), (*k).to_string()))
                 .collect(),
-            RunMode::Full => suite_kernels(SYMBOLIC_POLYBENCH_KERNELS),
+            RunMode::Full => all_accuracy_kernels(),
         },
         DatasetId::ParallelHw => parallel_kernels_for(mode)
             .iter()
@@ -237,22 +211,18 @@ pub fn kernels_for(dataset: DatasetId, mode: RunMode) -> Vec<(String, String)> {
     }
 }
 
-/// The symbolic-size PolyBench kernels whose derivation `cost` times in `mode`.
+/// The PolyBench kernels whose derivation with symbolic loop bounds `cost` times in `mode`.
 pub fn symbolic_kernels_for(mode: RunMode) -> &'static [&'static str] {
     match mode {
         RunMode::Quick => QUICK_SYMBOLIC_KERNELS,
-        RunMode::Full => SYMBOLIC_POLYBENCH_KERNELS,
+        RunMode::Full => POLYBENCH_KERNELS,
     }
 }
 
+/// All Einsum and PolyBench kernels as `(suite, kernel)`.
 pub fn all_accuracy_kernels() -> Vec<(String, String)> {
-    suite_kernels(POLYBENCH_KERNELS)
-}
-
-/// The Einsum kernels and the given PolyBench kernels as `(suite, kernel)`.
-fn suite_kernels(polybench: &[&str]) -> Vec<(String, String)> {
     let einsum = EINSUM_KERNELS.iter().map(|k| ("einsum", *k));
-    let polybench = polybench.iter().map(|k| ("polybench", *k));
+    let polybench = POLYBENCH_KERNELS.iter().map(|k| ("polybench", *k));
     einsum.chain(polybench).map(|(s, k)| (s.to_string(), k.to_string())).collect()
 }
 
@@ -804,7 +774,7 @@ mod tests {
         }
         assert_eq!(kernels_for(DatasetId::FaAccuracy, RunMode::Full).len(), 42);
         assert_eq!(kernels_for(DatasetId::FaAccuracy, RunMode::Quick).len(), 4);
-        assert_eq!(kernels_for(DatasetId::HwCounters, RunMode::Full).len(), 32);
+        assert_eq!(kernels_for(DatasetId::HwCounters, RunMode::Full).len(), 42);
         assert_eq!(kernels_for(DatasetId::ParallelHw, RunMode::Full).len(), 6);
         assert_eq!(kernels_for(DatasetId::ParallelHw, RunMode::Quick).len(), 2);
     }
