@@ -9,9 +9,16 @@
 #   mkdir -p ae-work
 #   podman run --rm -it -v "$PWD/ae-work:/work" autolala-ae
 #   podman run --rm -v "$PWD/ae-work:/work" autolala-ae run
+#
+# The stage `tools` contains the compilers and the libraries, but not AutoLALA and the Rust crates.
+# Make an image of this stage, and build AutoLALA from source with that image:
+#   podman build -f container/Containerfile.ae --target tools -t autolala-ae-tools:0.1.0 .
+#   podman build -f container/Containerfile.ae --build-arg TOOLS=localhost/autolala-ae-tools:0.1.0 -t autolala-ae .
 
-# ------------------------------------------------------------------ builder
-FROM docker.io/nixos/nix:2.31.5 AS builder
+ARG TOOLS=tools
+
+# -------------------------------------------------------------------- tools
+FROM docker.io/nixos/nix:2.31.5 AS tools
 
 ARG NIX_EXTRA_SUBSTITUTERS=""
 ARG NIX_EXTRA_TRUSTED_PUBLIC_KEYS=""
@@ -30,6 +37,13 @@ RUN mkdir -p /etc/nix && { \
     } >> /etc/nix/nix.conf
 
 WORKDIR /src
+
+COPY flake.nix flake.lock Cargo.lock rust-toolchain /src/
+COPY nix /src/nix
+RUN nix build --print-build-logs "path:/src#build-tools" -o /nix/var/nix/gcroots/autolala-build-tools
+
+# ------------------------------------------------------------------ builder
+FROM ${TOOLS} AS builder
 
 # Copy flake, Rust workspace, scripts, and clean reference assets explicitly so
 # generated local traces/databases (e.g. new-data/parallel-hw/traces) never

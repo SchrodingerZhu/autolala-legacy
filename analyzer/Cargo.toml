@@ -19,10 +19,11 @@ palc = { git = "https://github.com/oxalica/palc" }
 melior = { version = "0.27.4" }
 mlir-sys = "220.0.2"
 anyhow = { version = "1.0.98", features = ["backtrace"] }
-symbolica = { version = "2.2", default-features = false, features = [
+symbolica = { version = "3.1", default-features = false, features = [
     "bincode",
     "serde",
-    "gmp",
+    "integer-gmp",
+    "float-mpfr",
 ] }
 comfy-table = "7.1.4"
 ahash = "0.8.12"

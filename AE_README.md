@@ -36,8 +36,9 @@ These limits apply:
 | Computer | Linux on x86_64 or aarch64 |
 | Processor | 8 physical cores of the same speed. With fewer cores, Figure 9 is not complete or its errors are larger. |
 | Memory | 9 GiB of free memory |
+| Recommended | 16 cores with 32 threads, and 64 GB of memory. The program runs up to 32 simulations at the same time, one for each hardware thread. |
 | Disk | 25 GiB of free space for the results. The programs use 7 GB with Nix. The image is 4.4 GB, and its build temporarily uses approximately 20 GB. |
-| Software | Git, and one of these: Nix, Podman, Docker |
+| Software | One of these: Podman, Docker, or Nix with Git |
 | Time for the quick check | Approximately 2 minutes |
 | Time for the quick check and the full data | Approximately 2 hours |
 
@@ -46,10 +47,22 @@ During the run, do not use the computer for other work. Other programs change th
 
 ## 3. Start
 
-Do all steps in the top directory of the Git clone.
-Use Nix or a container. The results are the same.
+Download `autolala-ae-0.1.0.tar.gz` from the Zenodo record, and extract it:
+
+```bash
+tar -xzf autolala-ae-0.1.0.tar.gz
+cd autolala-ae-0.1.0
+```
+
+Do all steps in this directory. Use one of these three methods. The results are the same.
 
 ### Nix
+
+Nix needs a Git repository. Make one, and start the program:
+
+```bash
+git init -q && git add .
+```
 
 ```bash
 nix --extra-experimental-features 'nix-command flakes' run .#autolala-ae
@@ -74,6 +87,21 @@ podman run --rm -it -e TERM -e COLORTERM -e TERM_PROGRAM -v "$PWD/ae-work:/work"
 ```
 
 With Docker, write `docker` instead of `podman`, and add `--user "$(id -u):$(id -g)"` after `docker run`.
+
+### Released container
+
+The Zenodo record has an image for x86_64 and an image for aarch64. They contain all build tools, but not AutoLALA.
+Download the image for your computer and load it. On aarch64, write `aarch64` instead of `x86_64`:
+
+```bash
+podman load -i autolala-ae-tools-0.1.0-x86_64.tar.gz
+```
+
+Then build AutoLALA with it, and start it with the commands for the container above:
+
+```bash
+podman build -f container/Containerfile.ae --build-arg TOOLS=localhost/autolala-ae-tools:0.1.0 -t autolala-ae .
+```
 
 ### Run
 
@@ -223,18 +251,18 @@ Then the expected label of Figure 11 is AGREES.
 | Problem | What to do |
 | :--- | :--- |
 | `experimental Nix feature 'nix-command' is disabled` | Use the complete command from this guide, with `--extra-experimental-features`. |
-| Nix copies many files at each start | The directory is not a Git clone. Run `git init` and `git add .` in the top directory. |
+| Nix copies many files at each start | The directory is not a Git repository. Run `git init` and `git add .` in the top directory. |
 | `no such file or directory` for `ae-work` at the start of the container | Run `mkdir -p ae-work`. |
 | `Cannot write to /work` | Make sure that you can write to `ae-work`. On a system with SELinux, use `-v "$PWD/ae-work:/work:Z"`. |
 | Some items failed, or the result is INCOMPLETE | Start the same command again. The program repeats only the failed items. |
 | Figure 9 shows DIFFERS | Stop all other programs. Then run `autolala-ae --mode full run parallel-hw --reset` (section 5). |
-| `Cannot start new unlicensed Symbolica instance` | A different process on this computer uses Symbolica. Stop it, and start the same command again. |
+| `Cannot start another restricted Symbolica thread` | A different process on this computer uses Symbolica. Stop it, and start the same command again. |
 | Figures on the screen are not clear | Press b, or open the report in a browser. |
 | A tool is missing | Run `autolala-ae env` (section 5). It shows the tools that the program found. Only `perf` is optional. |
 
 To start again from the beginning, delete the directory `ae-work`.
 
-To remove the artifact, delete the clone. Then remove the programs with `nix-collect-garbage`, which deletes all Nix packages that are not in use, or remove the image with `podman rmi autolala-ae`.
+To remove the artifact, delete the directory. Then remove the programs with `nix-collect-garbage`, which deletes all Nix packages that are not in use, or remove the image with `podman rmi autolala-ae`.
 
 ## 7. License
 

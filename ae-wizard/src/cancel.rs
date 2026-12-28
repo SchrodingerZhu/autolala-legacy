@@ -367,7 +367,7 @@ pub(crate) fn check_success(out: &Output, label: &str) -> Result<()> {
         return Ok(());
     }
     let streams = [&out.stderr, &out.stdout].map(|stream| String::from_utf8_lossy(stream));
-    if streams.iter().any(|text| text.contains("Cannot start new unlicensed Symbolica instance")) {
+    if streams.iter().any(|text| text.contains("Cannot start another restricted Symbolica thread")) {
         bail!(
             "{label}: another program that uses Symbolica is running on this machine. Without a \
              license, only one can run at a time. Close it and start the run again"
@@ -585,7 +585,7 @@ mod tests {
             "step failed (exit status: 3): a.c:1: error: bad | note: see a.c | stop"
         );
         assert!(
-            failure("echo '│ Cannot start new unlicensed Symbolica instance │'; exit 1")
+            failure("echo '│ Cannot start another restricted Symbolica thread │'; exit 1")
                 .contains("only one can run at a time")
         );
     }

@@ -11,6 +11,7 @@ use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
 use anyhow::{Context, Result, bail};
+use symbolica::prelude::LicenseManager;
 
 use crate::cli::STATE_FILE;
 use crate::config;
@@ -94,12 +95,12 @@ pub fn submit_license_request(req: &LicenseRequest) -> Result<String, String> {
 
     let api_result = match req.kind {
         LicenseRequestKind::Hobbyist => {
-            symbolica::LicenseManager::request_hobbyist_license(name, email)
+            LicenseManager::request_hobbyist_license(name, email)
         }
         LicenseRequestKind::Trial => {
-            symbolica::LicenseManager::request_trial_license(name, email, company)
+            LicenseManager::request_trial_license(name, email, company)
         }
-        LicenseRequestKind::Resend => symbolica::LicenseManager::get_license_key(email),
+        LicenseRequestKind::Resend => LicenseManager::get_license_key(email),
     };
 
     match api_result {
@@ -164,7 +165,7 @@ pub fn check_in_this_process() -> ExitCode {
         println!("no key.");
         return ExitCode::FAILURE;
     };
-    match symbolica::LicenseManager::set_license_key(&key) {
+    match LicenseManager::set_license_key(&key) {
         Ok(()) => ExitCode::SUCCESS,
         Err(reason) => {
             println!("{}.", clean_symbolica_error(&reason).trim_end_matches('.'));

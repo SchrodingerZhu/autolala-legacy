@@ -109,6 +109,7 @@
             installPhase = ''
               mkdir -p $out/bin
               cp dineroIV $out/bin/
+              install -Dm644 COPYRIGHT -t $out/share/doc/dineroIV
             '';
           };
 
@@ -324,6 +325,18 @@
             };
           };
 
+          # Everything that the build of AutoLALA uses, without its source code
+          # and the Rust crates. The image `autolala-ae-tools` contains it.
+          build-tools = pkgs.linkFarm "autolala-build-tools" {
+            build = (autolala-bins.overrideAttrs {
+              src = pkgs.emptyDirectory;
+              cargoDeps = pkgs.emptyDirectory;
+            }).inputDerivation;
+            mlir = mlirPrefix;
+            gmp = gmpPrefix;
+            runtime = ae-runtime-env;
+          };
+
           linuxPackages = lib.optionalAttrs isLinux {
             container = import ./nix/container.nix {
               inherit pkgs lib autolala-bins ae-runtime-env;
@@ -333,7 +346,7 @@
         in
         {
           packages = {
-            inherit dineroIV pythonEnv ae-runtime-env autolala-bins autolala-ae;
+            inherit dineroIV pythonEnv ae-runtime-env build-tools autolala-bins autolala-ae;
             default = autolala-ae;
           } // linuxPackages;
 
